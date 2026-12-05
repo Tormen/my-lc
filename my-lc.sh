@@ -1672,6 +1672,11 @@ runlog_reduce() {
       if      (msg ~ /^service state: spawning/) ev = "START"
       else if (msg ~ /^service inactive/)        ev = "END"
       else if (msg ~ /^removing service/)        ev = "GONE"
+      # launchd files a refused request under the service it was ABOUT:
+      # "Caller not allowed to perform action: launchctl.41343, action =
+      # service print, ... uid = 1001" is a non-root status read, not the
+      # job failing, and its caller already saw the refusal.
+      else if (msg ~ /^Caller not allowed to perform action/) next
       else if ($3 == "E")                        ev = "ERR"
       else                                       next
       # the shape that carries the label in the message rather than the
@@ -5869,6 +5874,9 @@ rt_runlog() {
     printf '2026-09-02 03:57:16.023 Df launchd[1:976852b] [system:] removing service: eu.no-panic.t2\n'
     printf '2026-09-02 07:40:00.000 Df launchd[1:1234] [gui/%s/eu.no-panic.t3:] service state: spawning\n' "$(id -u)"
     printf '2026-09-02 07:40:01.000 Df launchd[1:1234] [system:] some unrelated chatter\n'
+    # ada 2026-12-06 00:41: uid 1001's status read during a run of
+    # my-rollout_auto, refused, showed in 'recent:' as the job's own ERR
+    printf '2026-09-02 07:40:02.000 E  launchd[1:1234] [system/eu.no-panic.t1 [41343]:] Caller not allowed to perform action: launchctl.41343, action = service print, code = 1: Operation not permitted, uid = 1001, euid = 1001\n'
   } | runlog_reduce '+0200'
   _rf="$_rl/root/my-lc/runs.tsv"
   _uf="$_rl/$_me/my-lc/runs.tsv"
@@ -5878,6 +5886,8 @@ rt_runlog() {
   t_eq "launchd's own complaint is kept, message only" \
     "Missing executable detected. Job: 'eu.no-panic.t2'" \
     "$(awk -F"$FS1" '$4=="ERR" { print $5 }' "$_rf")"
+  t_eq "another caller's refused request is not the job's ERR" '' \
+    "$(awk -F"$FS1" '$3=="eu.no-panic.t1" && $4=="ERR" { print $5 }' "$_rf")"
   t_eq 'a bootout is recorded as GONE'             'GONE'  "$(awk -F"$FS1" '$4=="GONE" { print $4 }' "$_rf")"
   t_eq 'chatter that names no service is dropped'  '4'     "$(awk 'END { print NR }' "$_rf")"
 

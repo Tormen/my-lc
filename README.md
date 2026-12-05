@@ -407,6 +407,12 @@ One root daemon serves every domain: reading the log is admin-only, so a
 per-user agent could not do it — but launchd's events name their domain, so
 each user's records land in that user's own directory.
 
+An ERR is launchd's own error about the service. launchd also logs a
+refused request under the service it named (`Caller not allowed to perform
+action: launchctl.<pid>, action = service print, ...`, a non-root
+`status`). That one is the caller's error, not the job's, so it is not
+recorded.
+
 Windows **overlap**, and each read reaches back to the newest record already
 held, so a boot, a crash or a deliberate stop is read back rather than lost
 (launchd has no start ordering for daemons, so the recorder can never be
