@@ -4299,13 +4299,26 @@ t_state() {
   else                                       printf 'off'; fi
 }
 
+# The services launchd has loaded in $DOMAIN, 'label pid' per line, the pid
+# empty when it is not running. Never 'launchctl list': that reports the
+# CALLER's own domain, which is not gui/<uid> when the caller runs outside
+# the user's Aqua session -- the gate's supervisor runs in session System,
+# where every fixture's pid read empty.
+t_loaded() {
+  launchctl print "$DOMAIN" 2>/dev/null | awk '
+    /^\tservices = \{/ { inb=1; next }
+    inb && /^\t\}/     { inb=0 }
+    inb && NF>=3        { print $3, ($1 == "0" || $1 == "-" ? "" : $1) }'
+}
+t_pid() { t_loaded | awk -v l="$1" '$1 == l { print $2; exit }'; }
+
 # Boot out and re-enable every fixture under prefix $1 -- by default the
 # current test's own, so one test never takes down another's.
 cleanup_fixtures() {
   _cfp="${1:-$SELFTEST_PREFIX}-"
   for _l in $(launchctl print-disabled "$DOMAIN" 2>/dev/null \
               | awk -F'"' -v p="$_cfp" 'index($2, p) == 1 { print $2 }' ; \
-              launchctl list 2>/dev/null | awk -v p="$_cfp" 'index($3, p) == 1 { print $3 }'); do
+              t_loaded | awk -v p="$_cfp" 'index($1, p) == 1 { print $1 }'); do
     t_guard "$_l"
     launchctl bootout "$DOMAIN/$_l" >/dev/null 2>&1
     launchctl enable  "$DOMAIN/$_l" >/dev/null 2>&1
@@ -4463,10 +4476,14 @@ run_tests() {
   esac
   printf '1..%s\n' "$_rt_n"
   resolve_domain
-  printf '%smy-lc %s self-tests — domain %s%s\n' "$C_HDR" "$VERSION" "$DOMAIN" "$C_OFF"
+  # The caller's launchd session (Aqua, Background, ...) beside the domain:
+  # a fixture bootstrapped into gui/<uid> from another session type may load
+  # and never start, and the run's own header should say which one it was.
+  printf '%smy-lc %s self-tests — domain %s, session %s%s\n' "$C_HDR" "$VERSION" "$DOMAIN" \
+    "$(launchctl managername 2>&1 | head -n 1)" "$C_OFF"
 
   # refuse to run if a stale fixture is lying around
-  if launchctl list 2>/dev/null | awk -v p="$SELFTEST_BASE-" 'index($3, p) == 1' | grep -q .; then
+  if t_loaded | awk -v p="$SELFTEST_BASE-" 'index($1, p) == 1' | grep -q .; then
     printf '\na selftest service is already loaded; booting it out first\n'
     cleanup_fixtures "$SELFTEST_BASE"
   fi
@@ -4679,14 +4696,14 @@ rt_readonly() {
 
   # ...and the loaded axis
   _bad=0
-  launchctl list 2>/dev/null | awk 'NR>1 {print $3}' > "$TMPD/t.loaded"
+  t_loaded | awk '{print $1}' > "$TMPD/t.loaded"
   while IFS= read -r _l; do
     [ -n "$_l" ] || continue
     _s=$(awk -F"$FS1" -v l="$_l" '$1==l { print $5; exit }' "$DB")
     [ -n "$_s" ] || continue
     case "$_s" in on|@off|orphan) ;; *) _bad=$((_bad+1)) ;; esac
   done < "$TMPD/t.loaded"
-  t_eq 'STATE agrees with launchctl list on every loaded service' 0 "$_bad"
+  t_eq "STATE agrees with launchctl print's loaded services" 0 "$_bad"
 
   # apple partition: no overlap, no gap
   _ap=$(awk -F"$FS1" '$4==1' "$DB" | wc -l | tr -d ' ')
@@ -4754,9 +4771,9 @@ rt_matrix() {
   t_run "$_lab" enable --now >/dev/null 2>&1
   t_eq 'off  + enable --now  -> on'  on   "$(t_state "$_lab")"
 
-  _pidb=$(launchctl list 2>/dev/null | awk -v l="$_lab" '$3==l {print $1}')
+  _pidb=$(t_pid "$_lab")
   t_run "$_lab" run >/dev/null 2>&1
-  _pida=$(launchctl list 2>/dev/null | awk -v l="$_lab" '$3==l {print $1}')
+  _pida=$(t_pid "$_lab")
   t_eq 'on   + run           -> on' on "$(t_state "$_lab")"
   if [ -n "$_pidb" ] && [ -n "$_pida" ] && [ "$_pidb" != "$_pida" ]; then
     t_ok 'on   + run           -> the program actually ran again (new pid)'
@@ -4800,9 +4817,9 @@ rt_matrix() {
   esac
   MY_LC_CONFIG="$TMPD/enabled.conf" "$0" $_scopeflag "$_lab" enable --now >/dev/null 2>&1
   t_eq 'off  + enable --now, state default enabled -> on' on "$(t_state "$_lab")"
-  _pidb=$(launchctl list 2>/dev/null | awk -v l="$_lab" '$3==l {print $1}')
+  _pidb=$(t_pid "$_lab")
   t_run "$_lab" restart >/dev/null 2>&1
-  _pida=$(launchctl list 2>/dev/null | awk -v l="$_lab" '$3==l {print $1}')
+  _pida=$(t_pid "$_lab")
   t_eq 'on   + restart       -> on'  on "$(t_state "$_lab")"
 
   cleanup_fixtures
@@ -5570,7 +5587,7 @@ rt_ctrlc() {
   _np=$!
   _i=0; _nd=
   while [ "$_i" -lt 100 ]; do
-    launchctl list 2>/dev/null | awk -v p="$_nb-" 'index($3, p) == 1' | grep -q . && break
+    t_loaded | awk -v p="$_nb-" 'index($1, p) == 1' | grep -q . && break
     sleep 0.2; _i=$((_i + 1))
   done
   for _d in /tmp/"$SCRIPT_NAME".*/restartrace; do
@@ -5582,7 +5599,7 @@ rt_ctrlc() {
   t_eq 'ONE line on stderr: interrupted, no verdict' '1:1' \
     "$(grep -c . "$_cd/err"):$(grep -c 'interrupted -- no verdict' "$_cd/err")"
   t_eq 'its fixtures: none left' 0 \
-    "$(launchctl list 2>/dev/null | awk -v p="$_nb-" 'index($3, p) == 1' | wc -l | tr -d ' ')"
+    "$(t_loaded | awk -v p="$_nb-" 'index($1, p) == 1' | wc -l | tr -d ' ')"
   t_eq 'its temp dir: gone' gone "$( [ -n "$_nd" ] && [ ! -e "$_nd" ] && echo gone )"
   t_eq 'and a fixture of the OUTER run: still loaded -- the nested run swept only its own base' on "$(t_state "$_keep")"
   t_eq 'a base outside the selftest prefix is refused: the suite would sweep it' 2 \
@@ -5692,9 +5709,9 @@ rt_chain() {
   esac
 
   # and it runs in the order typed
-  _p1=$(launchctl list 2>/dev/null | awk -v l="$_lab" '$3==l {print $1}')
+  _p1=$(t_pid "$_lab")
   _o=$(_c truncate restart "$_lab" --go)
-  _p2=$(launchctl list 2>/dev/null | awk -v l="$_lab" '$3==l {print $1}')
+  _p2=$(t_pid "$_lab")
   t_eq 'truncate ran' 0 "$(wc -c < "$_cd2/e.log" | tr -d ' ')"
   if [ -n "$_p1" ] && [ -n "$_p2" ] && [ "$_p1" != "$_p2" ]; then
     t_ok 'restart ran too, after the truncate'
