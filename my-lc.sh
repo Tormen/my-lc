@@ -1390,9 +1390,10 @@ discover_scope() {
     # A watch that is not ARMED will never fire, and looks exactly like one
     # that is: the service sits there and nothing happens. launchd says so in
     # the event channel and nothing else does. Only watch and queue rows pay
-    # for the per-service query - a handful on any machine.
-    case "$_tg" in
-      *watch*|*queue*)
+    # for the per-service query - one launchctl call each, 44 in
+    # ada's system domain; completion reads only STATE, so it skips them.
+    case "$COMPLETE:$_tg" in
+      0:*watch*|0:*queue*)
         live_print "$_dm" "$_lab"
         if [ -s "$TMPD/print.live" ]; then
           case "$(awk '/watching = /{ print $3; exit }' "$TMPD/print.live")" in
