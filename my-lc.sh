@@ -155,7 +155,7 @@ usage: $SCRIPT_NAME [OPTIONS] [FILTER ...] [VERB]
            what can be restored
 
   --enabled          only services that could run or are running (default)
-  --disabled         only services that are switched off
+  --disabled         only services that are switched off (enable's default)
   --all              no state filter
   --apple            ONLY Apple/System services (excluded by default)
   --with-apple       add Apple services to the selection
@@ -497,6 +497,7 @@ DEFAULT_COMMAND=status
 #   enabled  = on / @on  — could run, or is running
 #   disabled = off / @off
 #   all      = no state filter
+# except for 'enable', which looks among the disabled services.
 DEFAULT_FILTER_STATE=enabled
 
 # Which domain a bare 'my-lc' looks at: daemons | agents | both
@@ -1578,6 +1579,31 @@ select_records() {
 
   sort -f "$TMPD/sel" > "$_out"
 }
+
+# The state filter when no option names one: the verbs pick it. enable's
+# targets are the disabled services, which the config's default (shipped:
+# enabled) would hide.
+state_default() {
+  case " $1" in
+    *" enable "*) printf 'disabled\n' ;;
+    *)            printf '%s\n' "$DEFAULT_FILTER_STATE" ;;
+  esac
+}
+
+# After an empty selection: say what the state filter hid, and the option
+# that shows it -- "1 disabled service matches: add --disabled".
+hidden_by_state() (
+  case "$FILTER_STATE" in enabled) _o=disabled ;; *) _o=enabled ;; esac
+  for FILTER_STATE in "$_o" all; do
+    select_records "$DB" "$TMPD/sel.hidden"
+    _h=$(wc -l < "$TMPD/sel.hidden" | tr -d ' ')
+    [ "$_h" -gt 0 ] && break
+  done
+  [ "$_h" -gt 0 ] || return 0
+  _w=$FILTER_STATE; [ "$_w" = all ] && _w='other-state'
+  if [ "$_h" = 1 ]; then _m='service matches'; else _m='services match'; fi
+  printf '    > %s %s %s: add --%s\n' "$_h" "$_w" "$_m" "$FILTER_STATE"
+)
 
 # ======================================================================
 # the run recorder
@@ -3936,6 +3962,7 @@ do_action() {
   _n=$(wc -l < "$_sel" | tr -d ' ')
   if [ "$_n" = 0 ]; then
     err "nothing matched$( [ -n "$FILTERS" ] && printf ': %s' "$FILTERS" )"
+    [ -n "$FILTERS" ] && [ "$FILTER_STATE" != all ] && hidden_by_state >&2
     return 0
   fi
   if [ "$VERB" = edit ] && [ "$_n" -gt 1 ]; then
@@ -4136,8 +4163,8 @@ my_lc_main() {
   if [ "$WANT_VERSION" = 1 ]; then show_version; exit 0; fi
 
   [ -z "$SCOPE" ]        && SCOPE=$DEFAULT_SCOPE
-  [ -z "$FILTER_STATE" ] && FILTER_STATE=$DEFAULT_FILTER_STATE
   if [ -z "$VERBS" ]; then VERB=$DEFAULT_COMMAND; VERBS="$VERB "; fi
+  [ -z "$FILTER_STATE" ] && FILTER_STATE=$(state_default "$VERBS")
   [ -z "$APPLE_MODE" ]   && APPLE_MODE=exclude
   FILTERS=$(printf '%s' "$FILTERS" | sed 's/^ *//')
 
@@ -4748,10 +4775,21 @@ rt_matrix() {
   t_eq 'on   + stop          -> @on' '@on' "$(t_state "$_lab")"
 
   t_run "$_lab" start >/dev/null 2>&1
-  t_run "$_lab" disable --now >/dev/null 2>&1
+  # the real case (horse 2026-12-06): disable --now, then enable --now with
+  # the same filter and the shipped state default (enabled), no --all --
+  # enable said 'nothing matched', its target hidden as disabled
+  sed 's/^DEFAULT_FILTER_STATE=.*/DEFAULT_FILTER_STATE=enabled/' "$T_CONF" > "$TMPD/enabled.conf"
+  _scopeflag=; [ "$SCOPE" = agents ] && _scopeflag=--agents
+  MY_LC_CONFIG="$TMPD/enabled.conf" "$0" $_scopeflag "$_lab" disable --now >/dev/null 2>&1
   t_eq 'on   + disable --now -> off' off "$(t_state "$_lab")"
-
-  t_run "$_lab" enable --now >/dev/null 2>&1
+  _o=$(MY_LC_CONFIG="$TMPD/enabled.conf" "$0" $_scopeflag "$_lab" start 2>&1)
+  case "$_o" in
+    *"nothing matched"*"1 disabled service matches: add --disabled"*)
+      t_ok "nothing matched names the state that hid the match" ;;
+    *) t_no 'the hidden match is named' '1 disabled service matches: add --disabled' "$_o" ;;
+  esac
+  MY_LC_CONFIG="$TMPD/enabled.conf" "$0" $_scopeflag "$_lab" enable --now >/dev/null 2>&1
+  t_eq 'off  + enable --now, state default enabled -> on' on "$(t_state "$_lab")"
   _pidb=$(launchctl list 2>/dev/null | awk -v l="$_lab" '$3==l {print $1}')
   t_run "$_lab" restart >/dev/null 2>&1
   _pida=$(launchctl list 2>/dev/null | awk -v l="$_lab" '$3==l {print $1}')
@@ -4783,6 +4821,24 @@ rt_hints() {
     *"unknown option"*) t_ok 'a genuinely unknown option is still an error' ;;
     *) t_no 'unknown option' 'unknown option: --nonsense-flag' "$_o" ;;
   esac
+
+  # the verb picks the state filter no option named (horse 2026-12-06:
+  # 'enable --now' after 'disable --now' said 'nothing matched')
+  t_eq 'enable looks among the disabled services' disabled \
+    "$(DEFAULT_FILTER_STATE=enabled; state_default 'enable ')"
+  t_eq 'and in a chain too' disabled \
+    "$(DEFAULT_FILTER_STATE=enabled; state_default 'truncate enable restart ')"
+  t_eq 'every other verb keeps the configured default' enabled \
+    "$(DEFAULT_FILTER_STATE=enabled; state_default 'disable ')"
+  # an empty selection names what the state filter hid, from the table alone
+  printf 'eu.x.hid\t\t/L/eu.x.hid.plist\t0\toff\t\tNOT-RUN\t\t\t/bin/true\t\t\t\n' > "$TMPD/hid.db"
+  _o=$(DB="$TMPD/hid.db"; FILTERS=eu.x.hid; FILTER_STATE=enabled; APPLE_MODE=exclude
+       WANT_RUNNING=0; WANT_FAILED=0; WANT_STDERR=0; WANT_STDOUT=0; hidden_by_state)
+  t_eq 'nothing matched names the state that hid it' \
+    '    > 1 disabled service matches: add --disabled' "$_o"
+  _o=$(DB="$TMPD/hid.db"; FILTERS=eu.x.nowhere; FILTER_STATE=enabled; APPLE_MODE=exclude
+       WANT_RUNNING=0; WANT_FAILED=0; WANT_STDERR=0; WANT_STDOUT=0; hidden_by_state)
+  t_eq 'and says nothing when no state hides a match' '' "$_o"
 
   # kill on a KeepAlive service must warn that it comes straight back
   _pl=$(t_plist keep '<key>KeepAlive</key><true/>' '<key>RunAtLoad</key><true/>')
