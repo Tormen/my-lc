@@ -365,6 +365,7 @@ TRIGGER column's answer, and saying it twice told you nothing:
 | | |
 |---|---|
 | `RUNNING SINCE:2026-07-06_1216 [58d5h] pid 864` | with its uptime |
+| `RUNNING pid 864` | its start could not be read, or `ps` gave one in the future |
 | `OK LAST:2026-09-02_1732[0]` | the raw exit code beside the word derived from it |
 | `FAILED LAST:2026-09-02_1732[1 general error]` | so a wrong reading is visible here |
 | `NOT-RUN` / `NOT-STARTED` / `STOPPED` | states, not outcomes — left uncoloured |

@@ -1034,37 +1034,40 @@ load_loaded_set() {
 # One ps call for every process start time, instead of two forks per
 # running service. Written to a file, so the join can read it in awk.
 load_ps_map() {
-  # 'ps -o lstart' prints LOCAL time with no offset, and the civil-days
-  # arithmetic below necessarily treats it as UTC - so every process start
-  # came out shifted by the timezone offset (two hours here).
-  #
-  # Rather than parse an offset and guess about DST, calibrate against a
-  # process whose true start time is known exactly: pid 1 is launchd, and it
-  # starts at boot, which kern.boottime gives as a real epoch. The difference
-  # between its naive value and that IS the correction for every other row.
-  _psboot=$(sysctl -n kern.boottime 2>/dev/null \
-            | sed -n 's/^{ *sec *= *\([0-9][0-9]*\).*/\1/p')
-  ps -eo pid=,lstart= 2>/dev/null | awk -v S="$FS1" -v boot="${_psboot:-0}" '
-    BEGIN { OFS=S; split("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec", mn, " ")
-            for (i = 1; i <= 12; i++) m[mn[i]] = i }
-    {
-      pid = $1; mon = m[$3]; day = $4; split($5, t, ":"); yr = $6
-      y = yr; mo = mon; d = day
+  ps -eo pid=,lstart= 2>/dev/null \
+    | ps_map_reduce "$(date '+%s %Y %m %d %H %M %S')" > "$TMPD/psmap"
+}
+
+# 'pid lstart' lines in, 'pid epoch' records out. $1 is the clock read once,
+# 'epoch Y m d H M S' (local). 'ps -o lstart' prints LOCAL time with no
+# offset, and the civil-days arithmetic treats it as UTC; the difference
+# between the naive value of the local clock and its epoch IS the correction
+# for every row. pid 1 against kern.boottime does not calibrate it: launchd
+# can start before the clock is set, and on horse (2026-12-06) that put a
+# job started at 19:13 the day before in 2083. A start after now is
+# no start at all, so it is left out - the row then says RUNNING without a
+# SINCE rather than a date nobody can have.
+ps_map_reduce() {
+  awk -v S="$FS1" -v clk="$1" '
+    function naive(y, mo, d, hh, mi, ss,   era, yoe, doy, doe) {
       y -= (mo <= 2)
       era = int((y >= 0 ? y : y - 399) / 400)
       yoe = y - era * 400
       doy = int((153 * (mo + (mo > 2 ? -3 : 9)) + 2) / 5) + d - 1
       doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
-      days = era * 146097 + doe - 719468
-      naive[pid] = days * 86400 + t[1] * 3600 + t[2] * 60 + t[3]
-      order[++n] = pid
+      return (era * 146097 + doe - 719468) * 86400 + hh * 3600 + mi * 60 + ss
     }
-    END {
-      # pid 1 is launchd; its start IS the boot time.
-      delta = (boot > 0 && (1 in naive)) ? naive[1] - boot : 0
-      for (i = 1; i <= n; i++) print order[i], naive[order[i]] - delta
+    BEGIN { OFS=S; split("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec", mn, " ")
+            for (i = 1; i <= 12; i++) m[mn[i]] = i
+            split(clk, c, " "); now = c[1] + 0
+            delta = naive(c[2] + 0, c[3] + 0, c[4] + 0, c[5] + 0, c[6] + 0, c[7] + 0) - now }
+    !($3 in m) || NF < 6 { next }
+    {
+      split($5, t, ":")
+      s = naive($6 + 0, m[$3], $4 + 0, t[1] + 0, t[2] + 0, t[3] + 0) - delta
+      if (s <= now + 60) print $1, s
     }
-  ' > "$TMPD/psmap"
+  '
 }
 
 
@@ -5176,19 +5179,20 @@ rt_pstime() {
   t_sec 'U. process start times are in local time'
   # 'ps -o lstart' prints local time with no offset, and the civil-days
   # arithmetic treats it as UTC - every start time came out shifted by the
-  # timezone (two hours here). pid 1 calibrates it: launchd starts at boot,
-  # and kern.boottime gives that as a true epoch.
+  # timezone (two hours here). The local clock, read once, calibrates it.
+  # horse, 2026-12-06 ~01:00: 'RUNNING SINCE:2083-10-28_1114 [0s] pid 80770'
+  # for a job running since 19:13; a pid 1 whose lstart reads 1970, as the
+  # calibration, gives exactly that date
+  _now=1796515200
+  { printf '    1 Thu Jan  1 01:00:00 1970\n'
+    printf '80770 %s\n' "$(date -r $((_now - 21600)) '+%a %b %e %T %Y')"
+    printf '80771 %s\n' "$(date -r $((_now + 3600)) '+%a %b %e %T %Y')"
+  } | ps_map_reduce "$(date -r "$_now" '+%s %Y %m %d %H %M %S')" > "$TMPD/psfix"
+  t_eq 'a job running for 6 h started 6 h back, whatever pid 1 says' \
+    "$((_now - 21600))" "$(awk -F"$FS1" '$1==80770 { print $2 }' "$TMPD/psfix")"
+  t_eq 'a start in the future is left out, not printed' '' \
+    "$(awk -F"$FS1" '$1==80771 { print $2 }' "$TMPD/psfix")"
   [ -s "$T_ROOT/psmap" ] || { t_no 'a ps map exists' 'entries' 'empty'; return; }
-  _p1=$(awk -F"$FS1" '$1==1 { print $2; exit }' "$T_ROOT/psmap")
-  if [ -z "$_p1" ]; then t_skip 'pid 1 calibration' 'pid 1 not in the ps map'; return; fi
-  if [ -z "$BOOT_EPOCH" ]; then t_skip 'pid 1 calibration' 'no boot time'; return; fi
-  _skew=$(( _p1 - BOOT_EPOCH ))
-  [ "$_skew" -lt 0 ] && _skew=$(( -_skew ))
-  if [ "$_skew" -le 2 ]; then
-    t_ok "launchd's start time matches kern.boottime (${_skew}s apart)"
-  else
-    t_no 'pid 1 start matches boot time' 'within 2s' "${_skew}s - a timezone offset would be 3600 or 7200"
-  fi
   # and a running service's start must agree with ps, not be hours off
   _rp=$(awk -F"$FS1" '$7 ~ /^run / { print $7; exit }' "$DB" | sed 's/.*pid //; s/ .*//')
   if [ -n "$_rp" ]; then
