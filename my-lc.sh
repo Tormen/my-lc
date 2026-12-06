@@ -5970,8 +5970,12 @@ rt_runlog() {
   _orph=$(awk -F"$FS1" '$5 == "orphan" { print $7 }' "$DB" | sort -u)
   if [ -z "$_orph" ]; then t_skip 'orphan STATUS' 'no orphans on this machine'
   else
+    # a literal newline: $(printf '\n') is empty, command substitution strips
+    # it, and the pattern became *-* -- matching NOT-RUN
+    _nl='
+'
     case "$_orph" in
-      -|*"$(printf '\n')-"*|-"$(printf '\n')"*) t_no 'orphan STATUS' 'a word, never a dash' "$_orph" ;;
+      -|*"$_nl"-"$_nl"*|*"$_nl"-|-"$_nl"*) t_no 'orphan STATUS' 'a word, never a dash' "$_orph" ;;
       *) t_ok 'an orphan row carries a status like any other' ;;
     esac
   fi
