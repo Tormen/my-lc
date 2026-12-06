@@ -334,8 +334,9 @@ usage: my-lc [OPTIONS] [FILTER ...] [VERB]
 ```
 
 `my-lc list` shows every **enabled** daemon — the ones that could run or
-are running; `enable` alone looks among the **disabled** ones, its targets,
-and "nothing matched" names the state option that would show a hidden match
+are running; `enable` alone looks at **every** state, since it acts on a
+disabled service and, with `--now`, starts an enabled one that is not
+running; "nothing matched" names the state option that would show a hidden match
 (`1 disabled service matches: add --disabled`). With no arguments at all, my-lc runs whatever `DEFAULT_COMMAND`
 in the config says, which ships as `status` (and `status` with no filter
 renders that same list). Any word that is not a verb or an option is a case-insensitive

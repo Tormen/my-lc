@@ -155,8 +155,8 @@ usage: $SCRIPT_NAME [OPTIONS] [FILTER ...] [VERB]
            what can be restored
 
   --enabled          only services that could run or are running (default)
-  --disabled         only services that are switched off (enable's default)
-  --all              no state filter
+  --disabled         only services that are switched off
+  --all              no state filter (enable's default)
   --apple            ONLY Apple/System services (excluded by default)
   --with-apple       add Apple services to the selection
   --running          only services with a live process
@@ -497,7 +497,8 @@ DEFAULT_COMMAND=status
 #   enabled  = on / @on  — could run, or is running
 #   disabled = off / @off
 #   all      = no state filter
-# except for 'enable', which looks among the disabled services.
+# except for 'enable', which looks at every state: it acts on a disabled
+# service, and with --now starts an enabled one that is not running.
 DEFAULT_FILTER_STATE=enabled
 
 # Which domain a bare 'my-lc' looks at: daemons | agents | both
@@ -1591,12 +1592,13 @@ select_records() {
   sort -f "$TMPD/sel" > "$_out"
 }
 
-# The state filter when no option names one: the verbs pick it. enable's
-# targets are the disabled services, which the config's default (shipped:
-# enabled) would hide.
+# The state filter when no option names one: the verbs pick it. enable acts
+# on every state but 'on' -- a disabled service, and with --now an @on one
+# that is not running -- so no state may hide its target: the config's
+# default (shipped: enabled) hid the disabled ones, 'disabled' the @on ones.
 state_default() {
   case " $1" in
-    *" enable "*) printf 'disabled\n' ;;
+    *" enable "*) printf 'all\n' ;;
     *)            printf '%s\n' "$DEFAULT_FILTER_STATE" ;;
   esac
 }
@@ -4852,10 +4854,15 @@ rt_hints() {
 
   # the verb picks the state filter no option named (horse 2026-12-06:
   # 'enable --now' after 'disable --now' said 'nothing matched')
-  t_eq 'enable looks among the disabled services' disabled \
+  t_eq 'enable looks at every state' all \
     "$(DEFAULT_FILTER_STATE=enabled; state_default 'enable ')"
-  t_eq 'and in a chain too' disabled \
+  t_eq 'and in a chain too' all \
     "$(DEFAULT_FILTER_STATE=enabled; state_default 'truncate enable restart ')"
+  # the gate on ada 2026-12-06: a config of 'all', a fresh fixture (@on, not
+  # loaded), 'enable --now' -- the state default 'disabled' hid it, so it was
+  # never started and 'run' said "is not started; 'start' it first"
+  t_eq 'enable keeps a configured all: an @on service is its target too' all \
+    "$(DEFAULT_FILTER_STATE=all; state_default 'enable ')"
   t_eq 'every other verb keeps the configured default' enabled \
     "$(DEFAULT_FILTER_STATE=enabled; state_default 'disable ')"
   # an empty selection names what the state filter hid, from the table alone
