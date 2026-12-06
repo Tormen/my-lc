@@ -4778,10 +4778,11 @@ rt_matrix() {
   t_run "$_lab" run >/dev/null 2>&1
   _pida=$(t_pid "$_lab")
   t_eq 'on   + run           -> on' on "$(t_state "$_lab")"
-  if [ -n "$_pidb" ] && [ -n "$_pida" ] && [ "$_pidb" != "$_pida" ]; then
-    t_ok 'on   + run           -> the program actually ran again (new pid)'
+  # no RunAtLoad: before 'run' it may never have started, and then has no pid
+  if [ -n "$_pida" ] && [ "$_pidb" != "$_pida" ]; then
+    t_ok 'on   + run           -> the program actually ran (a new pid)'
   else
-    t_no 'on + run re-ran the program' "a pid different from $_pidb" "$_pida"
+    t_no 'on + run re-ran the program' "a pid different from '${_pidb:-none}'" "$_pida"
   fi
 
   # STATUS must say what the state MEANS, not print a dash and leave the
