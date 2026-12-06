@@ -435,6 +435,10 @@ and harmless once the completion is gone.
 - The `user/<uid>` domain is not modelled — only `system` and `gui/<uid>`.
 - A service's run count and last exit code are per load: a restart resets
   them, and my-lc says so rather than showing a blank.
+- STATE needs launchctl to read the domain (`print`, `print-disabled`). A
+  caller it refuses — a sandboxed shell gets `Operation not permitted` —
+  gets that message as an error, never a table in which every service
+  reads `@on NOT-STARTED`.
 
 ## Install
 

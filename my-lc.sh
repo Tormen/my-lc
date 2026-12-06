@@ -1014,8 +1014,17 @@ db_row() {
 # One launchctl call for the whole flag axis, kept as a shell string so
 # the per-service lookup is a 'case' match rather than a fork.
 load_disabled_set() {
-  run_echoed launchctl print-disabled "$1" 2>/dev/null \
-    | awk -F'"' '/=> *disabled/ { print $2 }' > "$TMPD/disabled.$2"
+  lc_read "$TMPD/lcread" print-disabled "$1"
+  awk -F'"' '/=> *disabled/ { print $2 }' "$TMPD/lcread" > "$TMPD/disabled.$2"
+}
+
+# launchctl's answer about a whole domain, into file $1. A refused read
+# stops the run: built from an empty answer, every service would show as
+# @on and NOT-STARTED, a disabled one included.
+lc_read() {
+  _lf=$1; shift
+  run_echoed launchctl "$@" > "$_lf" 2> "$TMPD/lcread.err" \
+    || die "launchctl $* answered '$(head -n 1 "$TMPD/lcread.err")', so no STATE can be told"
 }
 
 # One launchctl call for the whole loaded axis, for THIS domain.
@@ -1024,12 +1033,13 @@ load_disabled_set() {
 # 'launchctl print <domain>' lists the domain's services with their pid
 # and last exit status, and works without root.
 load_loaded_set() {
-  run_echoed launchctl print "$1" 2>/dev/null | awk -v S="$FS1" '
+  lc_read "$TMPD/lcread" print "$1"
+  awk -v S="$FS1" '
     BEGIN { OFS=S }
     /^\tservices = \{/ { inb=1; next }
     inb && /^\t\}/     { inb=0 }
     inb && NF>=3        { print $3 S $1 S $2 }
-  ' S="$FS1" > "$TMPD/loaded"
+  ' S="$FS1" "$TMPD/lcread" > "$TMPD/loaded"
 }
 
 # One ps call for every process start time, instead of two forks per
@@ -4839,6 +4849,26 @@ rt_hints() {
   _o=$(DB="$TMPD/hid.db"; FILTERS=eu.x.nowhere; FILTER_STATE=enabled; APPLE_MODE=exclude
        WANT_RUNNING=0; WANT_FAILED=0; WANT_STDERR=0; WANT_STDOUT=0; hidden_by_state)
   t_eq 'and says nothing when no state hides a match' '' "$_o"
+  # launchctl refusing to read a domain (a sandboxed caller, ada 2026-12-06:
+  # every daemon listed '@on NOT-STARTED', a disabled one included) is an
+  # error, never a table built from the empty answer
+  _sd="$TMPD/refuse"; mkdir "$_sd"
+  cat > "$_sd/launchctl" <<'STUB'
+#!/bin/dash
+case "$1" in
+  print)          echo 'Could not print domain: 1: Operation not permitted' >&2; exit 1 ;;
+  print-disabled) echo 'Could not print cache: 1: Operation not permitted' >&2; exit 1 ;;
+esac
+exec /bin/launchctl "$@"
+STUB
+  chmod 755 "$_sd/launchctl"
+  _o=$(PATH="$_sd:$PATH" MY_LC_CONFIG="$T_CONF" "$0" --all do-mirror list 2>&1)
+  t_eq 'a refused domain read fails [rc]' 1 "$?"
+  case "$_o" in
+    *'Operation not permitted'*@on*|*@on*'Operation not permitted'*) t_no 'refused read' 'the error alone' "$_o" ;;
+    *'Operation not permitted'*) t_ok "...naming launchctl's refusal, and lists nothing" ;;
+    *) t_no 'refused read' "launchctl's message" "$_o" ;;
+  esac
 
   # kill on a KeepAlive service must warn that it comes straight back
   _pl=$(t_plist keep '<key>KeepAlive</key><true/>' '<key>RunAtLoad</key><true/>')

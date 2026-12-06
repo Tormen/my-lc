@@ -114,3 +114,6 @@ v_edit	loadeddiff	runs the edit verb through the program
 cmd_install	runlog	runs install / uninstall / the collector through the program
 cmd_uninstall	runlog	runs install / uninstall / the collector through the program
 cmd_runlog_collect	runlog	runs install / uninstall / the collector through the program
+lc_read	hints	reads a domain through the program (a refused read is an error)
+load_disabled_set	hints	reads a domain through the program (a refused read is an error)
+load_loaded_set	hints	reads a domain through the program (a refused read is an error)
