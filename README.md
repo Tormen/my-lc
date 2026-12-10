@@ -460,7 +460,10 @@ state — the log watermarks and the run records under `<data>/<user>/my-lc`
 `<log>/root/my-lc-runlog.err|.out`, and `CONFIG_SEARCH_DIR` for the search
 above. There but unreadable is an error, never the fallback. A key the config
 sets (`STATE_DIR`, `RUNLOG_STATE`) still wins. `my-lc --version` names the exact build: a hash of the
-file itself, plus the commit it was stamped from.
+file itself, beside the release it is based on. In a checkout git counts from the release commit -- the
+last commit that changed the `SCRIPT_VERSION` line, never a tag (`v1.0.6+2 (f96e310..6f0cfe9: 2 commit(s)
+past the v1.0.6 release, unreleased, ...)`), only commits touching my-lc's folder; a copy with no git shows
+the commit it was stamped from.
 
 `my-lc --run-tests [agents|daemons] [NAME]` (NAME: only the tests whose title contains it) runs the built-in suite against the
 real launchd — never mocked — on throwaway services labelled

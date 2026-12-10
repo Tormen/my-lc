@@ -9,16 +9,14 @@ SCRIPT_NAME=my-lc
 # Identity is the BUILD ID: a hash of this file's own bytes, computed at
 # runtime. It is always correct and needs nothing remembered, so it is what
 # two copies are compared on.
-# SCRIPT_COMMIT is optional provenance, baked in by '--stamp-version' before
-# a deploy so a binary can be traced back to a commit. It is deliberately
-# NOT authoritative: it is stamped by hand and goes stale silently if the
-# file is edited afterwards.
+# SCRIPT_VERSION names the release these bytes are based on; only a release
+# commit sets it ('my-rollout release', which does not tag).
+# SCRIPT_COMMIT is provenance, written by a release and by '--stamp-version',
+# so a copy with no git beside it can be traced back to a commit. It is
+# deliberately NOT authoritative: it goes stale silently if the file is
+# edited afterwards.
 SCRIPT_VERSION="v1.0.5"
 SCRIPT_COMMIT="0724fd7"
-# What git said about this build when it was stamped: 'git describe --tags
-# --long' -- <nearest tag>-<commits since it>-g<short sha>. It says whether
-# these bytes ARE that release or work on top of it, on a machine with no git.
-SCRIPT_RELEASE="v1.0.5-26-g0724fd7"
 VERSION="$SCRIPT_VERSION"
 
 # --- runtime flags -----------------------------------------------------
@@ -3778,11 +3776,10 @@ check_now_misuse() {
 # The authoritative identity: the stamped commit when there is one, else a
 # hash of this file's content. Either way two copies can be compared by
 # running each and diffing the output.
-# The directory holding the REAL file, symlinks resolved. /LINKS/bin/<tool> is
+# The REAL file, symlinks resolved, as an absolute path. /LINKS/bin/<tool> is
 # a farm link into ANOTHER repo, so asking git from there answers about THAT
-# repo -- and once it has a tag of its own, this tool would report a stranger's
-# release as its own.
-_self_dir() {
+# repo -- and would report a stranger's history as this tool's.
+_self_path() {
   _sd_p=$0
   while [ -L "$_sd_p" ]; do
     _sd_t=$(readlink "$_sd_p") || break
@@ -3791,52 +3788,51 @@ _self_dir() {
       *)  _sd_p=$(dirname "$_sd_p")/$_sd_t ;;
     esac
   done
-  (cd "$(dirname "$_sd_p")" 2>/dev/null && pwd -P)
+  _sd_d=$(cd "$(dirname "$_sd_p")" 2>/dev/null && pwd -P) || return 1
+  printf '%s/%s' "$_sd_d" "$(basename "$_sd_p")"
 }
 
+# The version line: SCRIPT_VERSION, then how these bytes stand to that
+# release, with the raw values the reading rests on. The build id is ALWAYS
+# shown and is what two copies are compared on: it is computed from the bytes.
+#   v1.0.6 (f96e310: the v1.0.6 release commit, build 0a026b32339a)
+#   v1.0.6+2 (f96e310..6f0cfe9: 2 commit(s) past the v1.0.6 release, unreleased, build ...)
+#   v1.0.6 (commit 918120f, build ...)                  a copy with no git
+# The base is the RELEASE COMMIT -- the last commit that changed the
+# SCRIPT_VERSION line -- never the nearest tag: releases are not tagged, so a
+# tag names an older release than the number (my-appleRAID, 2026-12-09:
+# 'v8.3+27 (v8.2-27-g6f0cfe9: 27 commit(s) past v8.2 ...)' right after the
+# v8.3 release). Only commits that touch this file's folder count, so a
+# checkout inside a shared repo (the /LINKS/src container) does not count its
+# siblings' work. A copy with no git cannot count: it shows its stamp.
 script_version_string() {
-  # The build id is ALWAYS shown and is the authoritative identity: it is
-  # computed from this file's bytes, so it cannot be stale or wrong. The
-  # commit is provenance only - it is stamped by hand and will silently
-  # point at the wrong commit if someone edits after stamping, so it must
-  # never be what two copies are compared on.
-  #
-  # SCRIPT_VERSION names the release these bytes are BASED on; git's own
-  # describe string says whether they ARE it, and is printed verbatim:
-  # <nearest tag>-<commits since it>-g<short sha>. Git first (exact in a
-  # checkout), the stamp second (a deployed copy has no git; it lags one
-  # release step, because stamping happens before the tag exists).
   _svs_b=$(build_id)
-  _svs_d=$(git -c safe.directory='*' -C "$(_self_dir)" describe --tags --long 2>/dev/null)
-  # describe answers about WHERE this file sits, not about what it is: a copy
-  # dropped in a foreign repo gets THAT repo's tags (/LINKS/global is one, and
-  # it holds the copies my-rollout promotes). The stamped commit is the
-  # proof -- a repo that does not have it is not this tool's repo.
-  if [ -n "$_svs_d" ] && [ -n "$SCRIPT_COMMIT" ] \
-     && ! git -c safe.directory='*' -C "$(_self_dir)" cat-file -e "${SCRIPT_COMMIT}^{commit}" 2>/dev/null; then
-    _svs_d=""
+  _svs_p=$(_self_path)
+  _svs_d=$(dirname "$_svs_p")
+  _svs_r=""
+  # git answers about WHERE this file sits, not about what it is: a copy in a
+  # foreign repo (/LINKS/global holds the copies my-rollout promotes) would
+  # read THAT repo's history. The stamped commit is the proof -- a repo
+  # without it is not this tool's repo.
+  if [ -z "$SCRIPT_COMMIT" ] \
+     || git -c safe.directory='*' -C "$_svs_d" cat-file -e "${SCRIPT_COMMIT}^{commit}" 2>/dev/null; then
+    _svs_r=$(git -c safe.directory='*' -C "$_svs_d" log -n 1 --format=%h -G '^SCRIPT_VERSION=' \
+      -- "$(basename "$_svs_p")" 2>/dev/null)
   fi
-  # The stamp is a PAIR, written together: without SCRIPT_COMMIT there is no
-  # stamp to fall back to, and a lone SCRIPT_RELEASE would be a release claim
-  # nothing backs -- an unstamped file says so.
-  if [ -z "$_svs_d" ] && [ -n "$SCRIPT_COMMIT" ]; then _svs_d=$SCRIPT_RELEASE; fi
-  case "$_svs_d" in
-    *-*-g*)
-      _svs_t=${_svs_d%-*-g*}
-      _svs_n=${_svs_d%-g*}; _svs_n=${_svs_n##*-}
-      if [ "$_svs_n" = 0 ]; then
-        printf '%s (%s: the %s tag, build %s)' "$SCRIPT_VERSION" "$_svs_d" "$_svs_t" "$_svs_b"
-      else
-        printf '%s+%s (%s: %s commit(s) past %s, unreleased, build %s)' \
-          "$SCRIPT_VERSION" "$_svs_n" "$_svs_d" "$_svs_n" "$_svs_t" "$_svs_b"
-      fi ;;
-    *)
-      if [ -n "$SCRIPT_COMMIT" ]; then
-        printf '%s (commit %s, build %s)' "$SCRIPT_VERSION" "$SCRIPT_COMMIT" "$_svs_b"
-      else
-        printf '%s (build %s, unstamped)' "$SCRIPT_VERSION" "$_svs_b"
-      fi ;;
-  esac
+  if [ -n "$_svs_r" ]; then
+    _svs_h=$(git -c safe.directory='*' -C "$_svs_d" rev-parse --short HEAD 2>/dev/null)
+    _svs_n=$(git -c safe.directory='*' -C "$_svs_d" rev-list --count "$_svs_r..HEAD" -- . 2>/dev/null)
+    if [ "$_svs_n" = 0 ]; then
+      printf '%s (%s: the %s release commit, build %s)' "$SCRIPT_VERSION" "$_svs_r" "$SCRIPT_VERSION" "$_svs_b"
+    else
+      printf '%s+%s (%s..%s: %s commit(s) past the %s release, unreleased, build %s)' \
+        "$SCRIPT_VERSION" "$_svs_n" "$_svs_r" "$_svs_h" "$_svs_n" "$SCRIPT_VERSION" "$_svs_b"
+    fi
+  elif [ -n "$SCRIPT_COMMIT" ]; then
+    printf '%s (commit %s, build %s)' "$SCRIPT_VERSION" "$SCRIPT_COMMIT" "$_svs_b"
+  else
+    printf '%s (build %s, unstamped)' "$SCRIPT_VERSION" "$_svs_b"
+  fi
 }
 
 build_id() { build_id_of "$0"; }
@@ -3910,16 +3906,13 @@ stamp_version() {
 
   # Write via a temp file and mv: replacing the inode leaves the running
   # copy intact, whereas rewriting in place can corrupt a script mid-read.
-  # git's own spelling, kept verbatim so it can be pasted back into git
-  _desc=$(git -c safe.directory='*' -C "$_here" describe --tags --long 2>/dev/null)
   _tmp=$(mktemp) || die 'could not create a temp file'
-  sed -e "s|^SCRIPT_COMMIT=\"[^\"]*\"|SCRIPT_COMMIT=\"$_new\"|" \
-      -e "s|^SCRIPT_RELEASE=\"[^\"]*\"|SCRIPT_RELEASE=\"$_desc\"|" "$_self" > "$_tmp" \
+  sed "s|^SCRIPT_COMMIT=\"[^\"]*\"|SCRIPT_COMMIT=\"$_new\"|" "$_self" > "$_tmp" \
     || { rm -f "$_tmp"; die 'could not rewrite SCRIPT_COMMIT'; }
   _mode=$(stat -Lf '%Lp' "$_self" 2>/dev/null)
   mv "$_tmp" "$_self" || { rm -f "$_tmp"; die 'could not replace the file'; }
   [ -n "$_mode" ] && chmod "$_mode" "$_self"
-  printf 'stamped SCRIPT_COMMIT: %s -> %s  SCRIPT_RELEASE=%s\n' "${_cur:-<empty>}" "$_new" "${_desc:-<no tag yet>}"
+  printf 'stamped SCRIPT_COMMIT: %s -> %s\n' "${_cur:-<empty>}" "$_new"
 
   git -C "$_here" add "$_self" || die 'git add failed'
   git -C "$_here" commit --amend --no-edit --no-verify >/dev/null 2>&1 \
@@ -4941,28 +4934,60 @@ rt_version() {
   _b3=$(/bin/dash "$TMPD/v1" --version 2>&1)
   t_eq 'an identical file reports the same build id' "$_b1" "$_b3"
 
-  # The version NAMES the release these bytes are based on, and only a
-  # release commit sets it -- nothing bumps it in between, so the tree never
-  # claims a version with no content behind it. Whether this build IS that
-  # release is git describe's business, and '--version' prints it. So the
-  # check here is that the number still names the nearest tag.
-  # The TOOL must never know where its source lives; a test may look at the
-  # directory of the file it was told to run, which is not the same thing.
-  _sdir=$(dirname "$0")
-  if ! command -v git >/dev/null 2>&1 || ! git -C "$_sdir" rev-parse --git-dir >/dev/null 2>&1
-  then t_skip 'the version names the release it is based on' 'not a git checkout'
-  else
-    _near=$(git -C "$_sdir" describe --tags --abbrev=0 2>/dev/null)
-    if [ -z "$_near" ]; then
-      t_ok 'no release tag yet - nothing for the version to name'
-    else
-      t_eq 'the version names the release it is based on' "$_near" "$VERSION"
-    fi
-    case $(script_version_string) in
-      *"unreleased"*|*"the $_near tag"*) t_ok '--version says whether these bytes are that release' ;;
-      *) t_no '--version states the release state' 'the tag, or unreleased' "$(script_version_string)" ;;
-    esac
+  # my-appleRAID on ada, 2026-12-09: after 'my-rollout release' (v8.3, which
+  # does not tag) and one commit, --version read 'v8.3+27 (v8.2-27-g6f0cfe9:
+  # 27 commit(s) past v8.2, unreleased ...)' -- the number from the release,
+  # the count from the last tag. my-lc counted the same way. The base is the
+  # release commit: tag v8.2, release v8.3 untagged, commit once.
+  if ! command -v git >/dev/null 2>&1; then
+    t_skip '--version counts from the release commit' 'git is not on PATH'; return 0
   fi
+  _vr="$TMPD/vrel"; mkdir -p "$_vr/tool" "$TMPD/vnogit" "$TMPD/vforeign"
+  _vg() { _vg_d=$1; shift
+    git -C "$_vg_d" -c user.email=t@example.invalid -c user.name=t -c commit.gpgsign=false "$@" >/dev/null 2>&1; }
+  _vv() { /bin/dash "$1" --version 2>&1 | awk 'NR == 1'; }
+  _vg "$_vr" init -q
+  sed -e 's/^SCRIPT_VERSION=.*/SCRIPT_VERSION="v8.2"/' -e 's/^SCRIPT_COMMIT=.*/SCRIPT_COMMIT=""/' \
+    "$0" > "$_vr/tool/my-lc.sh"
+  _vg "$_vr" add tool/my-lc.sh; _vg "$_vr" commit -q -m 'release v8.2'; _vg "$_vr" tag v8.2
+  echo work > "$_vr/tool/README"; _vg "$_vr" add tool/README; _vg "$_vr" commit -q -m 'work past v8.2'
+  _vbase=$(git -C "$_vr" rev-parse --short HEAD)
+  sed -e 's/^SCRIPT_VERSION=.*/SCRIPT_VERSION="v8.3"/' -e "s/^SCRIPT_COMMIT=.*/SCRIPT_COMMIT=\"$_vbase\"/" \
+    "$_vr/tool/my-lc.sh" > "$_vr/x" && mv "$_vr/x" "$_vr/tool/my-lc.sh"
+  _vg "$_vr" commit -q -a -m 'my-lc: release v8.3'
+  _vrel=$(git -C "$_vr" rev-parse --short HEAD)
+  _o=$(_vv "$_vr/tool/my-lc.sh")
+  case "$_o" in
+    "my-lc v8.3 ($_vrel: the v8.3 release commit, build "*) t_ok "at the untagged release: $_o" ;;
+    *) t_no 'at the untagged release' "my-lc v8.3 ($_vrel: the v8.3 release commit, build ...)" "$_o" ;;
+  esac
+
+  # a sibling's commit outside the tool's folder is not the tool's work
+  echo other > "$_vr/OTHER"; _vg "$_vr" add OTHER; _vg "$_vr" commit -q -m 'a sibling project'
+  echo test >> "$_vr/tool/README"; _vg "$_vr" commit -q -a -m 'one test commit'
+  _vhead=$(git -C "$_vr" rev-parse --short HEAD)
+  _o=$(_vv "$_vr/tool/my-lc.sh")
+  case "$_o" in
+    "my-lc v8.3+1 ($_vrel..$_vhead: 1 commit(s) past the v8.3 release, unreleased, build "*)
+      t_ok "one commit past it, the sibling's not counted: $_o" ;;
+    *) t_no 'one commit past the release' \
+         "my-lc v8.3+1 ($_vrel..$_vhead: 1 commit(s) past the v8.3 release, unreleased, build ...)" "$_o" ;;
+  esac
+  case "$_o" in *v8.2*) t_no '...and the older tag is no base' 'no v8.2' "$_o" ;;
+    *) t_ok '...and the older tag v8.2 is no base' ;; esac
+
+  # a copy with no git, and a copy in a foreign repo (/LINKS/global holds the
+  # promoted copies), show their stamp only
+  cp "$_vr/tool/my-lc.sh" "$TMPD/vnogit/my-lc.sh"
+  _o=$(_vv "$TMPD/vnogit/my-lc.sh")
+  case "$_o" in "my-lc v8.3 (commit $_vbase, build "*) t_ok "a copy with no git shows its stamp: $_o" ;;
+    *) t_no 'a copy with no git' "my-lc v8.3 (commit $_vbase, build ...)" "$_o" ;; esac
+  _vg "$TMPD/vforeign" init -q
+  cp "$_vr/tool/my-lc.sh" "$TMPD/vforeign/my-lc.sh"
+  _vg "$TMPD/vforeign" add my-lc.sh; _vg "$TMPD/vforeign" commit -q -m promote; _vg "$TMPD/vforeign" tag v9.9
+  _o=$(_vv "$TMPD/vforeign/my-lc.sh")
+  case "$_o" in "my-lc v8.3 (commit $_vbase, build "*) t_ok "a copy in a foreign repo shows its stamp: $_o" ;;
+    *) t_no 'a copy in a foreign repo' "my-lc v8.3 (commit $_vbase, build ...)" "$_o" ;; esac
 }
 
 rt_program() {
