@@ -424,9 +424,18 @@ first at boot). How far back it reaches is capped by `RUNLOG_BACKFILL`, and
 each file keeps at most `RUNLOG_MAX_LINES` records. Duplicates are dropped
 by timestamp.
 
+It runs inside my-load's CPU budget: its plist runs
+`<MY_LOAD> run --cores 0 --priority 9 "my-lc run recorder" -- my-lc
+--runlog-collect`, so it waits only while the budget is overrun or a
+priority-9+ run is ahead, never behind a test suite that merely asked first.
+With `MY_LOAD` empty, or naming no program, it runs outside any budget and
+`install` says so.
+
 `my-lc install` again reports whether it is running, how much it has
 collected, and whether it is running code older than what is deployed —
-offering the restart. `my-lc uninstall` removes it; `--purge` removes
+offering the restart. A plist that differs from what this copy writes
+(`MY_LOAD` set since it was installed, say) is written again by root, and
+the restart offered. `my-lc uninstall` removes it; `--purge` removes
 everything my-lc ever wrote, naming first the plists `delete` set aside.
 The `fpath=(...)` line in your `~/.zshrc` is left alone: it is your file,
 and harmless once the completion is gone.
@@ -446,7 +455,7 @@ and harmless once the completion is gone.
 Drop `my-lc` in the path. It installs its own zsh completion on first run.
 
 Every tunable (`RUN_WAIT`, `RELEASE_WAIT`, `CAL_SKEW`, the recorder's
-`RUNLOG_*`, `TIME_FORMAT`, ...) is in the config; `my-lc --create-config`
+`RUNLOG_*` and `MY_LOAD`, `TIME_FORMAT`, ...) is in the config; `my-lc --create-config`
 prints it, annotated. None is needed: without one, the built-in defaults
 apply. The search order is `$MY_LC_CONFIG`, `--config <FILE>`,
 `$CONFIG_SEARCH_DIR/my-lc.conf` (then `$CONFIG_SEARCH_DIR/my-lc`),

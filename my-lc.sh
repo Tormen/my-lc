@@ -76,6 +76,7 @@ RUNLOG_STATE=
 RUNLOG_MAX_LINES=20000
 RUNLOG_POLL=60
 RUNLOG_BACKFILL=900
+MY_LOAD="/LINKS/bin/my-load"
 RECENT_RUNS=6
 WIDTH_LABEL=auto
 COLOR=auto
@@ -126,6 +127,9 @@ usage: $SCRIPT_NAME [OPTIONS] [FILTER ...] [VERB]
              from the log on demand costs ~15s per hour, so this is the
              only way a run time can be free. Needs root: reading the log
              is admin-only, and one root daemon serves every domain.
+             It runs inside my-load's CPU budget (MY_LOAD) at priority 9.
+             On an installed recorder whose plist differs from what this
+             copy writes, root writes it again and offers the restart.
   uninstall  remove it. --purge also deletes everything my-lc ever wrote:
              its state directories (INCLUDING plists 'delete' put aside),
              its own logs, and the zsh completion it installs.
@@ -574,6 +578,14 @@ RECENT_RUNS=6
 # up. Reading a window rather than streaming one is what makes that
 # recoverable: the first read simply looks further back.
 RUNLOG_BACKFILL=900
+
+# The CPU budget the recorder runs in: its plist runs
+#   <MY_LOAD> run --cores 0 --priority 9 "my-lc run recorder" -- my-lc --runlog-collect
+# so it waits only while the budget is overrun or a run of priority 9 or more
+# is ahead - never behind a test suite that merely asked first - and counts
+# as the CPU it really uses. Empty, or no program there: it runs outside any
+# budget, and 'install' says so.
+MY_LOAD="/LINKS/bin/my-load"
 
 # A log delta larger than this (bytes) is reported as a size rather than a
 # line count: counting lines means reading the whole thing, and a
@@ -1792,6 +1804,9 @@ runlog_plist_content() {
   printf '<plist version="1.0">\n<dict>\n'
   printf '  <key>Label</key>\n  <string>%s</string>\n' "$RUNLOG_LABEL"
   printf '  <key>ProgramArguments</key>\n  <array>\n'
+  if runlog_budgeted; then
+    printf '    <string>%s</string>\n' "$MY_LOAD" run --cores 0 --priority 9 "$SCRIPT_NAME run recorder" --
+  fi
   printf '    <string>%s</string>\n' "$1"
   printf '    <string>--runlog-collect</string>\n'
   printf '  </array>\n'
@@ -1800,6 +1815,31 @@ runlog_plist_content() {
   printf '  <key>StandardErrorPath</key>\n  <string>%s.err</string>\n' "$RUNLOG_LOG"
   printf '  <key>StandardOutPath</key>\n  <string>%s.out</string>\n' "$RUNLOG_LOG"
   printf '</dict>\n</plist>\n'
+}
+
+# Does the recorder run inside my-load's CPU budget? Only when MY_LOAD names
+# a program: a plist naming a missing one would never start at all.
+runlog_budgeted() { [ -n "$MY_LOAD" ] && [ -x "$MY_LOAD" ]; }
+
+# One line when it does not, so a recorder outside the budget is never silent.
+runlog_budget_note() {
+  runlog_budgeted && return 0
+  printf '    > runs outside a CPU budget: MY_LOAD (%s) names no program\n' "${MY_LOAD:-empty}"
+}
+
+# A plist's ProgramArguments, one per line.
+runlog_plist_argv() {
+  _ai=0
+  while _av=$(plutil -extract "ProgramArguments.$_ai" raw -o - "$1" 2>/dev/null); do
+    printf '%s\n' "$_av"
+    _ai=$((_ai + 1))
+  done
+}
+
+# The my-lc a recorder plist runs: the argument before --runlog-collect,
+# whether or not my-load wraps it.
+runlog_plist_prog() {
+  runlog_plist_argv "$1" | awk '$0 == "--runlog-collect" { print prev; exit } { prev = $0 }'
 }
 
 # The path this copy was invoked as. The plist has to name a program, and
@@ -1824,6 +1864,7 @@ runlog_status() {
   then msg "the run recorder is installed and RUNNING (pid $_pid)"
   else msg "the run recorder is installed, but is NOT running - 'my-lc $RUNLOG_LABEL' says why"; fi
   printf '    > %s\n' "$_rp"
+  runlog_budget_note
   _base=$(printf '%s' "$RUNLOG_STATE" | sed 's|/@USER@.*||')
   _any=0
   for _d in "$_base"/*; do
@@ -1843,7 +1884,7 @@ runlog_status() {
   # run - a stale copy in another directory, or a promote that has not
   # happened - and that is invisible from the outside: the daemon runs, says
   # nothing, and records with whatever code it was given.
-  _dprog=$(plutil -extract ProgramArguments.0 raw -o - "$_rp" 2>/dev/null)
+  _dprog=$(runlog_plist_prog "$_rp")
   if [ -n "$_dprog" ] && [ -r "$_dprog" ]; then
     _dbid=$(build_id_of "$_dprog")
     _mbid=$(build_id)
@@ -1879,21 +1920,33 @@ runlog_status() {
   fi
 }
 
-# An installed plist without the installer comment, but otherwise the job this
-# copy would write: root writes it again WITH the comment -- the job does not
-# change, so it is not reloaded. Any other difference is left alone, and said.
-runlog_plist_comment() {
-  grep -q '^<!-- installed by ' "$1" 2>/dev/null && return 0
+# The installed plist against the one this copy writes, installer comments
+# aside. Equal: nothing to do. Only the comment missing: root writes it again,
+# the same job, not reloaded. The job itself differs (a MY_LOAD set or
+# cleared, say): root writes it and marks the recorder stale, so the restart
+# offer reloads it. Anyone else is told what root would do.
+runlog_plist_sync() {
   runlog_plist_content "$2" > "$TMPD/runlog.plist"
-  if [ "$(grep -v '^<!-- installed by ' "$TMPD/runlog.plist")" != "$(cat "$1")" ]; then
-    printf "    > %s has no installer comment, and differs from what this my-lc writes -- '%s uninstall', then install\n" \
-      "$1" "$SCRIPT_NAME"
-  elif [ "$(id -u)" != 0 ]; then
-    printf "    > %s has no installer comment -- '%s install' as root writes it\n" "$1" "$SCRIPT_NAME"
-  elif mv "$TMPD/runlog.plist" "$1" && chmod 644 "$1" && chown root:wheel "$1"; then
+  if [ "$(grep -v '^<!-- installed by ' "$TMPD/runlog.plist")" = "$(grep -v '^<!-- installed by ' "$1")" ]; then
+    grep -q '^<!-- installed by ' "$1" && return 0
+    _what='has no installer comment'; _job=same
+  else
+    _what='differs from what this my-lc writes'; _job=changed
+  fi
+  if [ "$(id -u)" != 0 ]; then
+    printf "    > %s %s -- '%s install' as root writes it\n" "$1" "$_what" "$SCRIPT_NAME"
+    return 0
+  fi
+  if ! { mv "$TMPD/runlog.plist" "$1" && chmod 644 "$1" && chown root:wheel "$1"; }; then
+    printf '    > %s %s, and writing it again failed\n' "$1" "$_what" >&2
+    EXITCODE=1; return 0
+  fi
+  if [ "$_job" = same ]; then
     printf '    > %s: written again with its installer comment (it had none) -- the same job, not reloaded\n' "$1"
   else
-    printf '    > %s: has no installer comment, and writing it again failed\n' "$1" >&2
+    printf '    > %s: written again, the job changed -- it now runs: %s\n' \
+      "$1" "$(runlog_plist_argv "$1" | paste -s -d ' ' -)"
+    RUNLOG_STALE=1
   fi
 }
 
@@ -1901,10 +1954,10 @@ cmd_install() {
   _rp=$(runlog_plist)
   _prog=$(runlog_program)
   if [ -f "$_rp" ]; then
-    _had=$(plutil -extract ProgramArguments.0 raw -o - "$_rp" 2>/dev/null)
+    _had=$(runlog_plist_prog "$_rp")
     if [ "$_had" = "$_prog" ]; then
       runlog_status
-      runlog_plist_comment "$_rp" "$_prog"
+      runlog_plist_sync "$_rp" "$_prog"
       # Naming the command is not the same as offering to run it: my-lc knows
       # the recorder is behind, and it is the one thing to do about it.
       if [ "$RUNLOG_STALE" = 1 ]; then
@@ -1922,7 +1975,7 @@ cmd_install() {
           # refusal, it is a service left stopped
           DOMAIN=system; _dm=system
           _label=$RUNLOG_LABEL; _plist=$_rp; _state=on; _trig=boot+keep
-          _pr=$_had; _us=; _ef=; _of=
+          _pr=$(program_of_plist "$_rp"); _us=; _ef=; _of=
           v_restart
         else
           msg "left running; $SCRIPT_NAME restart $RUNLOG_LABEL picks up the new one"
@@ -1948,7 +2001,10 @@ cmd_install() {
     printf 'this would install the run recorder:\n\n'
     printf '  %s%s%s\n' "$C_HDR" "$RUNLOG_LABEL" "$C_OFF"
     printf '      - write %s\n' "$_rp"
-    printf '      - run %s --runlog-collect, restarted for as long as it is installed\n' "$_prog"
+    runlog_plist_content "$_prog" > "$TMPD/runlog.plan"
+    printf '      - run %s, restarted for as long as it is installed\n' \
+      "$(runlog_plist_argv "$TMPD/runlog.plan" | paste -s -d ' ' -)"
+    runlog_budget_note | sed 's/^    >/       /'
     printf '      - record launchd run events into %s\n' "$(runlog_file '<user>')"
     printf '      - so that a run time costs a file read instead of ~15s of log scanning\n'
     printf '\n  afterwards, %s install reports what it has collected\n' "$SCRIPT_NAME"
@@ -6066,6 +6122,11 @@ rt_runlog() {
   t_eq 'and a mere state is left plain' ''                     "$(status_colour 'NOT-RUN')"
   COLOR=never; setup_color
 
+  # outside a budget unless a test says otherwise: the default names a real
+  # path, and whether it is there depends on the machine
+  MY_LOAD_SAVE=$MY_LOAD; MY_LOAD=
+  printf '#!/bin/sh\nexit 0\n' > "$_rl/my-load"; chmod 755 "$_rl/my-load"
+
   # A caller that knows the plist but not the program must not be refused:
   # 'restart' stops FIRST, so a refusal there leaves the service stopped -
   # which is exactly what it did.
@@ -6091,6 +6152,29 @@ rt_runlog() {
     "$(plutil -extract ProgramArguments.0 raw -o - "$_rl/p.plist" 2>/dev/null)"
   t_eq 'with the collect verb, so the daemon IS my-lc' '--runlog-collect' \
     "$(plutil -extract ProgramArguments.1 raw -o - "$_rl/p.plist" 2>/dev/null)"
+
+  # inside my-load's CPU budget (py/my-load: a service waits only while the
+  # budget is overrun or a priority-9+ run is ahead, never behind a suite that
+  # merely asked first - ada 2026-12-14, load 47 on 18 cores)
+  MY_LOAD="$_rl/my-load"
+  runlog_plist_content /LINKS/sbin/my-lc > "$_rl/w.plist"
+  t_eq 'with MY_LOAD a program, the recorder runs inside its budget at priority 9' \
+    "$_rl/my-load run --cores 0 --priority 9 $SCRIPT_NAME run recorder -- /LINKS/sbin/my-lc --runlog-collect" \
+    "$(runlog_plist_argv "$_rl/w.plist" | paste -s -d ' ' -)"
+  t_eq 'and its name for my-load is one argument' "$SCRIPT_NAME run recorder" \
+    "$(plutil -extract ProgramArguments.6 raw -o - "$_rl/w.plist" 2>/dev/null)"
+  t_eq 'the my-lc a wrapped plist runs is the one before --runlog-collect' \
+    '/LINKS/sbin/my-lc' "$(runlog_plist_prog "$_rl/w.plist")"
+  t_eq 'and so is an unwrapped one'  '/usr/bin/true' "$(runlog_plist_prog "$_rl/p.plist")"
+  t_eq 'it says nothing while inside the budget' '' "$(runlog_budget_note)"
+  MY_LOAD="$_rl/no-such-my-load"
+  runlog_plist_content /LINKS/sbin/my-lc > "$_rl/w.plist"
+  t_eq 'a MY_LOAD that names no program leaves the recorder unwrapped' \
+    '/LINKS/sbin/my-lc --runlog-collect' "$(runlog_plist_argv "$_rl/w.plist" | paste -s -d ' ' -)"
+  t_eq 'and says so' \
+    "    > runs outside a CPU budget: MY_LOAD ($_rl/no-such-my-load) names no program" \
+    "$(runlog_budget_note)"
+  MY_LOAD=
 
   # the recorder IS my-lc, so its build id must equal this one - and comparing
   # mtimes (the first attempt) answered a different question: which file is
@@ -6148,9 +6232,41 @@ rt_runlog() {
        *) t_no 'no installer comment' "has no installer comment -- ... as root writes it" "$_o" ;; esac
   fi
   printf '<!-- x -->\n' >> "$(runlog_plist)"
-  _o=$(cmd_install 2>&1)
-  case "$_o" in *'differs from what this my-lc writes'*) t_ok '...and one that differs otherwise is left alone, and said' ;;
-    *) t_no 'differs otherwise' 'differs from what this my-lc writes' "$_o" ;; esac
+  _o=$(cmd_install 2>&1 </dev/null)
+  if [ "$(id -u)" = 0 ]; then
+    case "$_o" in *'written again, the job changed'*) t_ok '...and one that differs otherwise, root writes again' ;;
+      *) t_no 'differs otherwise' 'written again, the job changed' "$_o" ;; esac
+  else
+    case "$_o" in *"differs from what this my-lc writes -- '$SCRIPT_NAME install' as root writes it"*)
+        t_ok '...and one that differs otherwise is named, for root to write again' ;;
+      *) t_no 'differs otherwise' "differs from what this my-lc writes -- ... as root writes it" "$_o" ;; esac
+  fi
+  # The real case: ada's recorder, installed 2026-10-28 unwrapped, meets a
+  # my-lc whose MY_LOAD is a program. It is the same my-lc, so not 'a
+  # different program'; the job changed, so root writes it and restarts it.
+  MY_LOAD=
+  runlog_plist_content "$(runlog_program)" > "$(runlog_plist)"
+  MY_LOAD="$_rl/my-load"
+  _o=$(cmd_install 2>&1 </dev/null)
+  case "$_o" in *'names a different program'*) t_no 'ada: an unwrapped recorder' 'the same my-lc' "$_o" ;;
+    *) t_ok 'ada: an unwrapped recorder is the same my-lc, not a different program' ;; esac
+  if [ "$(id -u)" = 0 ]; then
+    t_eq 'ada: root writes it inside the budget' "$_rl/my-load" \
+      "$(plutil -extract ProgramArguments.0 raw -o - "$(runlog_plist)" 2>/dev/null)"
+  else
+    case "$_o" in *"differs from what this my-lc writes -- '$SCRIPT_NAME install' as root writes it"*)
+        t_ok 'ada: its plist is named, for root to write inside the budget' ;;
+      *) t_no 'ada: an unwrapped recorder' "differs from what this my-lc writes -- ... as root writes it" "$_o" ;; esac
+  fi
+  # ...and once wrapped, install again changes nothing: ProgramArguments.0 is
+  # my-load now, and it is still this my-lc
+  runlog_plist_content "$(runlog_program)" > "$(runlog_plist)"
+  _o=$(cmd_install 2>&1 </dev/null)
+  case "$_o" in *'names a different program'*|*'differs from'*|*'written again'*)
+      t_no 'a wrapped recorder, installed again' 'its state, nothing to change' "$_o" ;;
+    *'run recorder is installed'*) t_ok 'a wrapped recorder, installed again, reports its state and changes nothing' ;;
+    *) t_no 'a wrapped recorder, installed again' 'the run recorder is installed...' "$_o" ;; esac
+  MY_LOAD=$MY_LOAD_SAVE
   RUNLOG_PLIST_DIR=$RUNLOG_PLIST_DIR_SAVE; RUNLOG_STATE=$RUNLOG_STATE_SAVE2; RUNLOG_LABEL=$RUNLOG_LABEL_SAVE
 
   # and it must refuse politely rather than half-installing -- against an
