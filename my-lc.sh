@@ -789,12 +789,22 @@ scan_plists() {
     function val(l) { sub(/^[^=]*=> /, "", l); gsub(/^"|"$/, "", l); return l }
     /^\{/ { flush(); idx++; next }
     /^\}/ { next }
+    # A trigger is its KEY, whatever form its value takes: StartCalendarInterval
+    # and LimitLoadToSessionType come as a dict or string or as an array,
+    # Sockets as a dict. Only KeepAlive false and RunAtLoad false mean none.
+    /^ *"[A-Za-z]+" *=>/ {
+      k=$0; sub(/^ *"/,"",k); sub(/".*/,"",k)
+      if (k == "StartCalendarInterval")  cal=1
+      if (k == "WatchPaths")             hw=1
+      if (k == "QueueDirectories")       hq=1
+      if (k == "Sockets")                sock=1
+      if (k == "MachServices")           xpc=1
+      if (k == "LimitLoadToSessionType") login=1
+      if (k == "KeepAlive" && $0 !~ /=> *(0|false)$/) keep=1
+      if (k == "RunAtLoad" && $0 ~ /=> *(1|true)$/)   boot=1
+    }
     /^ *"[A-Za-z]+" *=> *\[/ {
       arr=$0; sub(/^ *"/,"",arr); sub(/".*/,"",arr)
-      if (arr == "WatchPaths")       hw=1
-      if (arr == "QueueDirectories") hq=1
-      if (arr == "Sockets")          sock=1
-      if (arr == "MachServices")     xpc=1
       next
     }
     /^ *\]/ { arr=""; next }
@@ -811,12 +821,7 @@ scan_plists() {
     /^ *"StandardOutPath" *=>/   { of=val($0) }
     /^ *"UserName" *=>/          { un=val($0) }
     /^ *"GroupName" *=>/         { gn=val($0) }
-    /^ *"RunAtLoad" *=> *(1|true)/   { boot=1 }
-    /^ *"KeepAlive" *=>/             { keep=1 }
     /^ *"StartInterval" *=>/         { iv=val($0); if (iv+0 == 0) iv="" }
-    /^ *"StartCalendarInterval" *=>/ { cal=1 }
-    /^ *"MachServices" *=>/          { xpc=1 }
-    /^ *"LimitLoadToSessionType" *=>/{ login=1 }
     END { flush() }
   ' "$TMPD/pp.raw" >> "$_out"
 }
@@ -4414,6 +4419,7 @@ _rt_list() {
   _rt filters             rt_filters && rt_filters
   _rt runlog              rt_runlog && rt_runlog
   _rt calendar            rt_calendar && rt_calendar
+  _rt trigger             rt_trigger && rt_trigger
   _rt stamp               rt_stamp && rt_stamp
   _rt plistchecks         rt_plistchecks && rt_plistchecks
   _rt restartrace         rt_restartrace && rt_restartrace
@@ -6417,6 +6423,49 @@ rt_calendar() {
   case "$_o" in *"DUE-WAS:$_dues"*) t_ok 'a run that missed its slot is reported against the schedule' ;;
     *) t_no 'skew reported' "DUE-WAS:$_dues" "$_o" ;; esac
   cleanup_fixtures
+}
+
+# TRIGGER names a key whatever form its value takes. The real case: ada,
+# 2026-12-17 18:40, 'my-lc my-plex list' showed eu.no-panic.my-plex_reencode
+# as 'manual', its StartCalendarInterval an ARRAY of one dict (my-plex
+# --install writes one dict per start time), so it got no NEXT: either.
+rt_trigger() {
+  t_sec 'AC. TRIGGER reads every form of its keys'
+  _tg="$TMPD/trig"; mkdir -p "$_tg"
+  _trig() {
+    { printf '<?xml version="1.0" encoding="UTF-8"?>\n'
+      printf '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+      printf '<plist version="1.0"><dict><key>Label</key><string>trig</string>\n'
+      printf '<key>ProgramArguments</key><array><string>/usr/bin/true</string></array>\n'
+      printf '%s\n' "$1"
+      printf '</dict></plist>\n'; } > "$_tg/t.plist"
+    printf '%s\n' "$_tg/t.plist" > "$_tg/list"
+    scan_plists "$_tg/list" "$_tg/out"
+    awk -F "$FS1" '{ print $3 }' "$_tg/out"
+  }
+  t_eq 'a calendar ARRAY is cal (my-plex_reencode, one dict per start time)' cal \
+    "$(_trig '<key>EnvironmentVariables</key><dict><key>PATH</key><string>/usr/bin:/bin</string></dict><key>ProcessType</key><string>Background</string><key>StartCalendarInterval</key><array><dict><key>Hour</key><integer>2</integer><key>Minute</key><integer>0</integer></dict></array>')"
+  t_eq 'a calendar dict is cal' cal \
+    "$(_trig '<key>StartCalendarInterval</key><dict><key>Hour</key><integer>2</integer></dict>')"
+  t_eq 'Sockets, a dict of listeners (sshd), is sock' sock \
+    "$(_trig '<key>Sockets</key><dict><key>Listeners</key><dict><key>SockServiceName</key><string>ssh</string></dict></dict>')"
+  t_eq 'a session-type ARRAY is login' login \
+    "$(_trig '<key>LimitLoadToSessionType</key><array><string>Aqua</string></array>')"
+  t_eq 'a session-type string is login' login \
+    "$(_trig '<key>LimitLoadToSessionType</key><string>Aqua</string>')"
+  t_eq 'KeepAlive false keeps nothing alive' boot \
+    "$(_trig '<key>RunAtLoad</key><true/><key>KeepAlive</key><false/>')"
+  t_eq 'RunAtLoad false starts nothing' manual \
+    "$(_trig '<key>RunAtLoad</key><false/>')"
+  t_eq 'a compound trigger names each key' boot+keep+every600s \
+    "$(_trig '<key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>StartInterval</key><integer>600</integer>')"
+  t_eq 'KeepAlive with conditions is keep' keep \
+    "$(_trig '<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>')"
+  t_eq 'WatchPaths is watch' watch \
+    "$(_trig '<key>WatchPaths</key><array><string>/tmp/x</string></array>')"
+  t_eq 'and its paths are read' '/tmp/x|/tmp/y' \
+    "$(_trig '<key>WatchPaths</key><array><string>/tmp/x</string><string>/tmp/y</string></array>' >/dev/null
+       awk -F "$FS1" '{ print $9 }' "$_tg/out")"
 }
 
 rt_stamp() {
