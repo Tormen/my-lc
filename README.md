@@ -482,9 +482,11 @@ plain output — and never reads what is installed for real, so the tests run in
 parallel, one lane per core (ada: 39 s one after another, 9 s in lanes). Each
 reports `ok K - title` (K is its place in the list, whatever order the lanes
 finish in) and then `# <N>s title`, its time.
-Run unprivileged, it leaves `=> enabled` entries for those labels in
-launchd's override database — a fixed set, one per fixture label — which only
-root can clear; the suite prints the commands.
+It leaves four `=> enabled` entries in launchd's override database, the
+labels its tests switch off (`SELFTEST_OFF`): launchctl has no verb that
+removes an entry, and the next run writes them again. Any other selftest entry
+there it removes when run as root, and otherwise names, with the commands
+that remove it as root.
 
 `my-lc --run-tests --list` prints the run list, one `<title> TAB <its
 function>` per test, and runs nothing; `my-lc --run-tests [agents|daemons]

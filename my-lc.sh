@@ -4300,6 +4300,12 @@ case "${MY_LC_SELFTEST_BASE:-}" in
      exit 2 ;;
 esac
 SELFTEST_PREFIX=$SELFTEST_BASE
+# The only labels a test switches off, below the base. launchctl has no verb
+# that removes a label from the domain's override database -- 'enable' only
+# flips it to '=> enabled', and adds one for a label that had none -- so each
+# label ever disabled stays listed there for good. This list is the suite's
+# whole footprint there; t_residue reports any other selftest entry.
+SELFTEST_OFF='matrix-plain editdelete-editme undelete-ud completion-compl'
 
 t_ok()   { T_PASS=$((T_PASS+1)); printf '  PASS  %s\n' "$1"; }
 t_no()   { T_FAIL=$((T_FAIL+1)); EXITCODE=1
@@ -4364,13 +4370,18 @@ t_loaded() {
 }
 t_pid() { t_loaded | awk -v l="$1" '$1 == l { print $2; exit }'; }
 
-# Boot out and re-enable every fixture under prefix $1 -- by default the
-# current test's own, so one test never takes down another's.
+# Boot out every fixture under prefix $1 -- by default the current test's
+# own, so one test never takes down another's -- and re-enable the ones
+# that are disabled: only those, since 'enable' adds a label that had no
+# entry to the override database for good.
 cleanup_fixtures() {
   _cfp="${1:-$SELFTEST_PREFIX}-"
+  for _l in $(t_loaded | awk -v p="$_cfp" 'index($1, p) == 1 { print $1 }'); do
+    t_guard "$_l"
+    launchctl bootout "$DOMAIN/$_l" >/dev/null 2>&1
+  done
   for _l in $(launchctl print-disabled "$DOMAIN" 2>/dev/null \
-              | awk -F'"' -v p="$_cfp" 'index($2, p) == 1 { print $2 }' ; \
-              t_loaded | awk -v p="$_cfp" 'index($1, p) == 1 { print $1 }'); do
+              | awk -F'"' -v p="$_cfp" '/=> *disabled/ && index($2, p) == 1 { print $2 }'); do
     t_guard "$_l"
     launchctl bootout "$DOMAIN/$_l" >/dev/null 2>&1
     launchctl enable  "$DOMAIN/$_l" >/dev/null 2>&1
@@ -4605,17 +4616,11 @@ _rt_unknown_titles() {
   EXITCODE=1
 }
 
-# Say plainly what the suite could not take back. 'launchctl enable' clears
-# the disabled flag but does NOT remove the entry from the domain's override
-# database, and launchctl has no verb that does - so every label the suite
-# ever disabled stays listed there, as '=> enabled'. Harmless, but it is
-# litter in a system file and the user should hear it from the tool rather
-# than discover it.
+# The selftest entries in the domain's override database (see SELFTEST_OFF):
+# removed when the suite runs as root -- the file is root-owned --, else
+# said with the commands that remove them. The SELFTEST_OFF labels are left
+# alone: every run writes them again.
 t_residue() {
-  # Clean up properly rather than just reporting: 'launchctl enable' clears
-  # the flag but leaves the entry, and one per fixture label accumulates in
-  # the domain's override database run after run. The file is root-owned, so
-  # this only works when the suite runs as root; otherwise say what is left.
   # the system domain's file has no uid component; a gui domain's does
   if [ "$DOMAIN" = system ]; then _dbf=/var/db/com.apple.xpc.launchd/disabled.plist
   else _dbf=/var/db/com.apple.xpc.launchd/disabled.$DOMAIN_UID.plist; fi
@@ -4642,12 +4647,14 @@ t_residue() {
   printf '  followed by a reboot, since launchd caches the file in memory.\n'
 }
 
-# The selftest labels in launchd's disabled-database file $1. The FILE, not
-# 'launchctl print-disabled': launchd keeps its own copy until the next boot,
-# so an entry already removed from the file would still be listed there.
+# The selftest labels in launchd's disabled-database file $1, but those of
+# SELFTEST_OFF. The FILE, not 'launchctl print-disabled': launchd keeps its
+# own copy until the next boot, so an entry already removed from the file
+# would still be listed there.
 t_residue_list() {
   plutil -p -- "$1" 2>/dev/null \
-    | awk -F'"' -v p="$SELFTEST_BASE-" 'index($2, p) == 1 { print $2 }'
+    | awk -F'"' -v p="$SELFTEST_BASE-" -v off=" $SELFTEST_OFF " '
+        index($2, p) == 1 && !index(off, " " substr($2, length(p) + 1) " ") { print $2 }'
 }
 
 # The command that removes label $1 from launchd's disabled-database file $2:
@@ -4705,6 +4712,12 @@ rt_static() {
   sh -c "$(t_undisable_cmd "$SELFTEST_PREFIX-x" "$TMPD/dis.plist")" >/dev/null 2>&1
   t_eq 'the leftover-label removal deletes that dotted label, and only it' \
        '"com.x.keep" => true' "$(plutil -p -- "$TMPD/dis.plist" | awk '/=>/ { $1 = $1; print }')"
+  # the real case: ada's gate of v1.0.6 (2026-12-17) said 'left behind: 32
+  # selftest label(s)'; the fixed SELFTEST_OFF labels are not said
+  printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>%s-matrix-plain</key><false/><key>%s-failures-runok</key><false/><key>com.x.keep</key><true/></dict></plist>\n' \
+    "$SELFTEST_BASE" "$SELFTEST_BASE" > "$TMPD/res.plist"
+  t_eq 'the leftovers named are the selftest entries outside SELFTEST_OFF' \
+       "$SELFTEST_BASE-failures-runok" "$(t_residue_list "$TMPD/res.plist")"
   t_eq 'a test result is its TAP line, then its time as a TAP comment' \
        "$(printf 'not ok 3 - x\n# 7s x')" "$(_rt_tap 'not ok' 3 x 7)"
   "$0" -h >/dev/null 2>&1;    t_eq '-h exits 0' 0 $?
@@ -5909,6 +5922,19 @@ rt_failures() {
   case "$_o" in *'still running as pid '*) t_ok 'a program still alive is reported as running, not finished' ;;
     *) t_no 'long run' 'still running as pid N' "$_o" ;; esac
   cleanup_fixtures
+  # ada's gate of v1.0.6 (2026-12-17): runok and runlong, never disabled,
+  # were listed in the override database -- the cleanup's 'launchctl
+  # enable' adds an entry for a label that had none. A label new to each
+  # run: an entry, once there, stays listed until the next boot, so a fixed
+  # one would fail every run after a single regression. A regression adds
+  # one name a run, which t_residue then names.
+  _l6="$SELFTEST_PREFIX-noentry-$$"; t_guard "$_l6"
+  _mkr "$_l6" 'sleep 300'
+  MY_LC_CONFIG="$_fd/conf" "$0" $_sf "$_l6" enable --now >/dev/null 2>&1
+  t_eq 'the never-disabled fixture is on' on "$(t_state "$_l6")"
+  cleanup_fixtures
+  t_eq 'cleaning up a fixture it never disabled leaves no override entry' '' \
+       "$(launchctl print-disabled "$DOMAIN" 2>/dev/null | grep -F "\"$_l6\"")"
 }
 
 rt_sessiontrap() {
