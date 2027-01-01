@@ -5690,9 +5690,10 @@ rt_ctrlc() {
   _sf=; [ "$SCOPE" = agents ] && _sf=--agents
   MY_LC_CONFIG="$_cd/conf" "$0" $_sf "$_keep" enable --now >/dev/null 2>&1
 
-  # a background job of a non-interactive shell starts with SIGINT IGNORED,
-  # and an ignored signal cannot be trapped: perl puts it back to default
-  MY_LC_SELFTEST_BASE="$_nb" perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV' \
+  # Use only the fixture directory so the nested test can get ready under load.
+  # Perl restores SIGINT because a background shell job starts with it ignored.
+  MY_LC_CONFIG="$_cd/conf" MY_LC_SELFTEST_BASE="$_nb" \
+    perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV' \
     "$0" --run-tests "$SCOPE" restartrace > "$_cd/out" 2> "$_cd/err" &
   _np=$!
   _i=0; _nd=
