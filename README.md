@@ -201,9 +201,9 @@ a way to learn the raw commands.
 - **launchctl's numeric errors** (`Bootstrap failed: 5: Input/output
   error`) are translated to their actual causes, with launchctl's own words
   and exit code beside them.
-- **stderr is in the default listing, highlighted** — the volume of it
-  (`386463L`). The *time* lives in STATUS as `LAST-WROTE:`, because the same
-  timestamp in two columns of one row is noise.
+- **stderr is in the default listing, highlighted** when it has output.
+  ERR and OUT show line counts (`90L`) or byte sizes (`12.5MB`) for logs
+  above `BIG_DELTA`. STATUS dates the latest write as `LAST-WROTE:`.
   The one exception is a service whose stdout is the same file: an error
   cannot be told from ordinary output there, so it reads
   `merged with stdout: 90L` and is left plain rather than raising a false
@@ -301,10 +301,10 @@ a way to learn the raw commands.
   missing `Label`, no `Program` at all, and a `Label` that disagrees with
   the filename.
 - **Each log says how big it is**, behind its path — `(315L, 25KB)`, or
-  just the size once it is too large to count cheaply, or `empty` /
-  `does not exist yet`. A log the caller cannot read is marked `?` in the
-  table and `not readable as <user>` in its record and log section. A log
-  that is not a regular file (`/dev/console`) is named, never read.
+  the byte size alone above `BIG_DELTA`, or `empty` / `does not exist yet`.
+  An unreadable log is marked `?` in the table and `not readable as <user>`
+  in its record and log section. A log that is not a regular file
+  (`/dev/console`) is named, never read.
 - **`status` shows the command line, not just the program** — every
   argument as launchd would run it, quoted where needed:
   `/bin/sh -c "echo hi there"`. `program: /bin/sh` on its own says almost

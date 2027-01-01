@@ -116,6 +116,7 @@ cmd_uninstall	runlog	runs install / uninstall / the collector through the progra
 cmd_runlog_collect	runlog	runs install / uninstall / the collector through the program
 discover_scope	calendar	checks next times through status and list
 discover_scope	logs	checks log access in the table
+discover_scope	logsizes	checks large and shared logs through the table and record
 render_record	logs	checks log access in the record and log section
 lc_read	hints	reads a domain through the program (a refused read is an error)
 load_disabled_set	hints	reads a domain through the program (a refused read is an error)

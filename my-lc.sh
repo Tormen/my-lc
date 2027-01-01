@@ -215,11 +215,9 @@ TRIGGER — why it would run, read from the plist
   watch    WatchPaths           queue    QueueDirectories
   sock     Sockets              xpc      MachServices
   login    LimitLoadToSessionType        manual  none of the above
-  ERR shows the service's stderr line count. STATUS dates the last log
-  write. Non-empty stderr is highlighted. The exception is a
-  service whose stdout is the same file - an error cannot be told apart
-  from ordinary output there, so it reads 'merged with stdout: NNL' and is
-  left plain.
+  ERR and OUT show line counts, or byte sizes for logs above BIG_DELTA.
+  STATUS dates the last log write. Non-empty stderr is highlighted. A file
+  shared with stdout is labelled 'merged with stdout' and left plain.
 
   A trailing ! means a watched path is missing — usually why a watch
   service never fires. A ? marks a plist, watched path or log that the
@@ -421,9 +419,18 @@ log_file_access() {
   fi
 }
 
-# How big a log is, for the record view. The size is free from stat; the
-# line count is not, so a log past BIG_DELTA is reported by size alone
-# rather than reading a gigabyte to produce one number.
+# Measure a readable regular log. LOG_LINES is empty if the file is empty
+# or above BIG_DELTA, where the line count would require a full scan.
+measure_log() {
+  LOG_BYTES=$(stat -Lf '%z' -- "$1" 2>/dev/null) || return 1
+  LOG_LINES=
+  if [ "$LOG_BYTES" -gt 0 ] && [ "$LOG_BYTES" -le "$BIG_DELTA" ] 2>/dev/null; then
+    LOG_LINES=$(wc -l 2>/dev/null < "$1") || return 1
+    LOG_LINES=$((LOG_LINES))
+  fi
+}
+
+# What the record can show about a configured log and its last write.
 log_size_note() {
   [ -n "$1" ] || return 0
   log_file_access "$1"
@@ -432,18 +439,17 @@ log_size_note() {
     nonregular) printf 'not a regular file'; return ;;
     unreadable) printf 'not readable as %s' "$(id -un)"; return ;;
   esac
-  _lsz=$(stat -Lf '%z' "$1" 2>/dev/null)
-  [ -n "$_lsz" ] || return 0
+  measure_log "$1" || return 0
   _lmt=$(file_epoch "$1")
   _lwhen=
   [ -n "$_lmt" ] && _lwhen=", last $(when "$_lmt")"
   # An empty log still dates the run that truncated it - that mtime is
   # often the only evidence left that the service ran at all.
-  if [ "$_lsz" = 0 ]; then printf 'empty%s' "$_lwhen"; return; fi
-  if [ "$_lsz" -le "$BIG_DELTA" ] 2>/dev/null; then
-    printf '%sL, %s%s' "$(wc -l < "$1" 2>/dev/null | tr -d ' ')" "$(human_size "$_lsz")" "$_lwhen"
+  if [ "$LOG_BYTES" = 0 ]; then printf 'empty%s' "$_lwhen"; return; fi
+  if [ -n "$LOG_LINES" ]; then
+    printf '%sL, %s%s' "$LOG_LINES" "$(human_size "$LOG_BYTES")" "$_lwhen"
   else
-    printf '%s, too big to count lines cheaply%s' "$(human_size "$_lsz")" "$_lwhen"
+    printf '%s, too big to count lines cheaply%s' "$(human_size "$LOG_BYTES")" "$_lwhen"
   fi
 }
 
@@ -601,9 +607,8 @@ RUNLOG_BACKFILL=900
 # budget, and 'install' says so.
 MY_LOAD="/LINKS/bin/my-load"
 
-# A log delta larger than this (bytes) is reported as a size rather than a
-# line count: counting lines means reading the whole thing, and a
-# crash-looping daemon can leave a gigabyte behind.
+# Logs and log deltas above this size in bytes are reported by size.
+# Counting lines would read the whole file or delta.
 BIG_DELTA=1048576
 
 # Label column width: 'auto' fits the widest label, or give a number.
@@ -1368,25 +1373,22 @@ discover_scope() {
     esac
     _say=; case "$_su" in FAIL*) _say=say ;; esac
     [ "$VRB" = 1 ] && _say=say
-    [ "$_ei" = '?PENDING' ] && _ei=$(log_indicator "$_ef" "$_say")
-    [ "$_oi" = '?PENDING' ] && _oi=$(log_indicator "$_of" "$_say")
-    # A plist with no path at all never reaches log_indicator: the join
-    # settles it. Say it here, without a fork for every quiet row.
-    if [ "$_say" = say ]; then
-      [ "$_ei" = '-' ] && _ei='no path set'
-      [ "$_oi" = '-' ] && _oi='no path set'
+    # The plist join already marks an unset path, so only configured streams
+    # need measurement. A shared file gets one measurement and one label.
+    if [ "$_ei" = '?PENDING' ]; then
+      _ei=$(log_indicator "$_ef" "$_say")
+    elif [ "$_say" = say ]; then
+      _ei='no path set'
     fi
-    # When both streams point at ONE file the count is not stderr alone, and
-    # saying so matters: it is the difference between "90 lines of errors"
-    # and "90 lines of ordinary logging that happen to include stderr".
     if [ -n "$_ef" ] && [ "$_ef" = "$_of" ]; then
-      # One file for both streams: the count is not errors, it is everything
-      # the service logged. Say so in words rather than marking it, and
-      # leave it uncoloured - there is nothing here to alarm anyone.
       if [ "$_ei" != '-' ]; then
         _ei="merged with stdout: ${_ei%% *}"
       fi
       _oi='same file'
+    elif [ "$_oi" = '?PENDING' ]; then
+      _oi=$(log_indicator "$_of" "$_say")
+    elif [ "$_say" = say ]; then
+      _oi='no path set'
     fi
 
     # Bootout erases launchd's run state. The recorder and the job's own
@@ -1528,7 +1530,7 @@ runlog_recent() {
   ' "$_rf2"
 }
 
-# "12L 3h" for a non-empty log, "-" for missing/empty.
+# Lines or bytes for a non-empty log, "-" for missing/empty.
 # $2 = 'say': spell out what '-' is hiding. '-' conflates three different
 # facts - no path in the plist, a path with no file yet, and a file that is
 # there and empty - and on a FAILED service the difference is the whole
@@ -1542,16 +1544,14 @@ log_indicator() {
     nonregular) printf 'dev'; return ;;
     unreadable) printf '?'; return ;;
   esac
-  _sz=$(wc -c < "$1" 2>/dev/null | tr -d ' ')
-  [ "${_sz:-0}" -gt 0 ] 2>/dev/null || { [ "$2" = say ] && printf 'empty' || printf -- '-'; return; }
-  _ln=$(wc -l < "$1" 2>/dev/null | tr -d ' ')
-  _mt=$(file_epoch "$1")
-  # 'last' is not decoration: the file's mtime is when the most recent line
-  # was written, not when the first error happened, and the bare timestamp
-  # read as either.
-  # No timestamp here: STATUS carries LAST-WROTE, and the same moment in two
-  # columns of the same row is noise. ERR answers "how much", not "when".
-  printf '%sL' "$_ln"
+  measure_log "$1" || { printf '?'; return; }
+  if [ "$LOG_BYTES" = 0 ]; then
+    [ "$2" = say ] && printf 'empty' || printf -- '-'
+  elif [ -n "$LOG_LINES" ]; then
+    printf '%sL' "$LOG_LINES"
+  else
+    human_size "$LOG_BYTES"
+  fi
 }
 
 # ======================================================================
@@ -2251,8 +2251,8 @@ render_table() {
     # every non-empty one is coloured. The single exception is a log shared
     # with stdout: there is no way to tell an error from ordinary output in
     # it, so it is reported in words and left plain.
-    # Only an actual line count is worth alarming about. '-', an explanation
-    # of what is not there, and a log shared with stdout are all plain.
+    # A line count or byte size marks non-empty stderr. Missing, unreadable
+    # and shared logs are plain.
     case "$_er" in
       [0-9]*) printf '%s%s%s' "$C_BAD" "$_er" "$C_OFF" ;;
       *)      printf '%s' "$_er" ;;
@@ -5521,14 +5521,53 @@ rt_logsizes() {
 
   t_eq 'a missing log says so'             'does not exist yet' "$(log_size_note "$_lg/nope")"
   t_eq 'a directory is not a log'          'not a regular file' "$(log_size_note "$_lg")"
-  # counting lines in a huge log means reading it all, so past BIG_DELTA it
-  # is reported by size alone
-  _sv=$BIG_DELTA; BIG_DELTA=1   # the file is 6 bytes, so this makes it "large"
-  case "$(log_size_note "$_lg/three")" in
-    *'too big to count lines cheaply'*) t_ok 'a large log is reported by size alone' ;;
-    *) t_no 'large log note' 'too big to count lines cheaply' "$(log_size_note "$_lg/three")" ;;
+
+  # The table ran wc -l on every log, including a several-hundred-MB log.
+  # Vary the size across the real threshold and observe wc's input inode.
+  printf 'AGENT_DIRS="%s"\nDAEMON_DIRS="%s"\nRUNLOG_STATE="%s/runs/@USER@"\n' \
+    "$TMPD" "$TMPD" "$TMPD" >> "$T_CONF"
+  _large="$_lg/large.log"
+  awk 'BEGIN { for (i = 0; i < 262144; i++) print "1234567" }' > "$_large"
+  _large_label="$SELFTEST_PREFIX-large"
+  _shared_label="$SELFTEST_PREFIX-shared"
+  t_plist large "<key>StandardErrorPath</key><string>$_large</string>" >/dev/null
+  t_plist shared "<key>StandardErrorPath</key><string>$_lg/three</string>" \
+    "<key>StandardOutPath</key><string>$_lg/three</string>" >/dev/null
+
+  mkdir "$_lg/bin"
+  TEST_WC=$(command -v wc)
+  TEST_LARGE_INODE=$(stat -Lf '%i' "$_large")
+  TEST_SHARED_INODE=$(stat -Lf '%i' "$_lg/three")
+  TEST_WC_CALLS="$_lg/wc.calls"
+  export TEST_WC TEST_LARGE_INODE TEST_SHARED_INODE TEST_WC_CALLS
+  cat > "$_lg/bin/wc" <<'STUB'
+#!/bin/dash
+if [ "$1" = -l ] && [ -f /dev/fd/0 ]; then
+  case "$(stat -Lf '%i' /dev/fd/0)" in
+    "$TEST_LARGE_INODE") printf 'large\n' >> "$TEST_WC_CALLS" ;;
+    "$TEST_SHARED_INODE") printf 'shared\n' >> "$TEST_WC_CALLS" ;;
   esac
-  BIG_DELTA=$_sv
+fi
+exec "$TEST_WC" "$@"
+STUB
+  chmod 755 "$_lg/bin/wc"
+  : > "$TEST_WC_CALLS"
+  _o=$(PATH="$_lg/bin:$PATH" t_run list)
+  t_eq 'the table shows the large stderr log size' '2.0MB' \
+    "$(printf '%s\n' "$_o" | awk -v label="$_large_label" '$1 == label { print $NF }')"
+  case "$_o" in
+    *"$_shared_label"*'merged with stdout: 3L'*) t_ok 'the shared small log still shows its line count' ;;
+    *) t_no 'small shared log in the table' 'merged with stdout: 3L' "$_o" ;;
+  esac
+  t_eq 'the table counts lines once in a shared log' 1 \
+    "$(awk '$0 == "shared" { count++ } END { print count+0 }' "$TEST_WC_CALLS")"
+  _o=$(PATH="$_lg/bin:$PATH" t_run "$_large_label" status)
+  case "$_o" in
+    *'2.0MB, too big to count lines cheaply'*) t_ok 'the status record shows the large log size' ;;
+    *) t_no 'large log in the status record' '2.0MB, too big to count lines cheaply' "$_o" ;;
+  esac
+  t_eq 'neither view counts lines in the large log' 0 \
+    "$(awk '$0 == "large" { count++ } END { print count+0 }' "$TEST_WC_CALLS")"
 }
 
 rt_plistchecks() {
