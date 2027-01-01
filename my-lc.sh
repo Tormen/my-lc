@@ -231,8 +231,8 @@ STATUS — whatever is relevant for that kind of service
   OK LAST:<when>[0]   the raw exit code beside the word derived from it, so
   FAILED LAST:<when>[1 general error]        a wrong reading is visible here
   LAST:               a real run time, from the recorder ('install')
-  LAST~:              inferred, not observed: a boot-triggered service that
-                      has run, ran when it was loaded - i.e. at boot
+  LAST~:              estimated from the trigger when launchd has an exit
+                      code: boot time or the previous calendar occurrence
   LAST-WROTE:         when its log was last written, which is NOT when it
                       last ran - a service can run hourly and stay silent
   NEXT:               computed from the plist for an enabled calendar job
@@ -246,9 +246,7 @@ STATUS — whatever is relevant for that kind of service
                       will never fire. Marked !! but keeps its status
   NOT-STARTED         nothing runs it until you 'start' it, or until the
                       next boot if its STATE is @on
-  STOPPED             the same, but it demonstrably ran since this boot -
-                      it wrote a log, or my-lc started it - so it was
-                      started and then stopped
+  STOPPED             unloaded, with a recorded run or a log write since boot
   NOT-RUN             started and idle - there is no run to report yet
   !! CANNOT-WORK      it needs a GUI login session, and the system domain
                       has none - so no status of its own is worth showing.
@@ -1272,25 +1270,10 @@ discover_scope() {
       [ -z "$_last" ] && _last=$_lm
       [ "$_lm" -gt "$_last" ] 2>/dev/null && _last=$_lm
     done
-    # When it last ran, decided once for every kind of row. The recorder
-    # OBSERVED it; failing that there may be something to reason from, and a
-    # reasoned answer is marked '~'. An inference the log DISPROVES is not
-    # printed at all: a service whose log was written long after boot plainly
-    # ran after boot, whatever its trigger says.
+    # The recorder supplies the observed run time even after bootout.
     _lt=; _lts=
     if [ -n "$_lastrun" ]; then
       _lts=$(when "$_lastrun"); _lt="LAST:$_lts"
-    else
-      _inf=
-      case "$_tg" in
-        *cal*) [ -n "$_pl" ] && _inf=$(prev_calendar "$_pl") ;;
-      esac
-      if [ -z "$_inf" ]; then
-        case "$_tg" in *boot*) _inf=$BOOT_EPOCH ;; esac
-      fi
-      if [ -n "$_inf" ] && { [ -z "$_last" ] || [ "$_last" -le "$_inf" ] 2>/dev/null; }; then
-        _lts=$(when "$_inf"); _lt="LAST~:$_lts"
-      fi
     fi
     # \001 carries the RAW exit code. It is printed next to the word derived
     # from it - OK beside [0], FAILED beside [1 general error] - so a wrong
@@ -1298,6 +1281,20 @@ discover_scope() {
     # thought to look for it.
     case "$_su" in
       *"$(printf '\001')"*)
+        # A trigger can date a run only after launchd reports an exit. A
+        # newer log write rules out the estimate.
+        if [ -z "$_lt" ]; then
+          _inf=
+          case "$_tg" in
+            *cal*) [ -n "$_pl" ] && _inf=$(prev_calendar "$_pl") ;;
+          esac
+          if [ -z "$_inf" ]; then
+            case "$_tg" in *boot*) _inf=$BOOT_EPOCH ;; esac
+          fi
+          if [ -n "$_inf" ] && [ "${_last:-0}" -le "$_inf" ]; then
+            _lts=$(when "$_inf"); _lt="LAST~:$_lts"
+          fi
+        fi
         _word=${_su%%"$(printf '\001')"*}
         _rest=${_su#*"$(printf '\001')"}
         _code=${_rest%% *}
@@ -1362,21 +1359,15 @@ discover_scope() {
       _oi='same file'
     fi
 
-    # 'stopped' or merely 'not-started'? launchd keeps no trace of a job it
-    # has booted out - no runs, no exit code, not even that the label existed
-    # - so the difference is knowable only from evidence my-lc holds anyway:
-    # output written since boot, or a start of its own since boot. Absent
-    # both, say the neutral thing. This can only ever UNDER-claim: a service
-    # stopped without ever writing a log still reads not-started.
+    # Bootout erases launchd's run state. The recorder and the job's own
+    # logs can establish activity since boot. Watermarks track log offsets
+    # and are written even on a status read or before a failed action.
     case "$_su" in
       NOT-STARTED*)
-        _ev=0
-        [ -n "$_last" ] && [ -n "$BOOT_EPOCH" ] && [ "$_last" -gt "$BOOT_EPOCH" ] 2>/dev/null && _ev=1
-        if [ "$_ev" = 0 ]; then
-          _mk=$(file_epoch "$(mark_file "$_lab")")
-          [ -n "$_mk" ] && [ -n "$BOOT_EPOCH" ] && [ "$_mk" -gt "$BOOT_EPOCH" ] 2>/dev/null && _ev=1
-        fi
-        [ "$_ev" = 1 ] && _su="STOPPED${_su#NOT-STARTED}" ;;
+        if [ -n "$BOOT_EPOCH" ] && { [ "${_lastrun:-0}" -ge "$BOOT_EPOCH" ] ||
+                                    [ "${_last:-0}" -gt "$BOOT_EPOCH" ]; }; then
+          _su="STOPPED${_su#NOT-STARTED}"
+        fi ;;
     esac
     # Cross-check, where both answers exist and were arrived at independently:
     # the recorder OBSERVED when the run happened, the plist COMPUTES when it
@@ -2639,10 +2630,7 @@ show_loaded_diff() {
 # per candidate would need a timezone database this cannot have.
 next_calendar() { calendar_edge "$1" 1; }
 
-# The PREVIOUS occurrence is as computable as the next one, and it is the only
-# way a calendar job can date its last run before the recorder has seen one.
-# Reasoned, not observed - hence LAST~ - and the log mtime beside it is the
-# check: a schedule that says 03:17 next to a log written at 03:17 agrees.
+# The previous scheduled occurrence, used to estimate or cross-check a run.
 prev_calendar() { calendar_edge "$1" -1; }
 
 calendar_edge() {
@@ -4811,7 +4799,10 @@ t_run() {
 
 rt_matrix() {
   t_sec 'C. the STATE transition matrix'
-  _pl=$(t_plist plain)
+  # The installed recorder can retain runs from previous suites of this label.
+  printf 'AGENT_DIRS="%s"\nDAEMON_DIRS="%s"\nRUNLOG_STATE="%s/runs/@USER@"\n' \
+    "$TMPD" "$TMPD" "$TMPD" >> "$T_CONF"
+  _pl=$(t_plist plain "<key>StandardOutPath</key><string>$TMPD/plain.out</string>")
   _lab="$SELFTEST_PREFIX-plain"
   t_guard "$_lab"
 
@@ -4824,9 +4815,10 @@ rt_matrix() {
   t_eq 'off  + enable        -> @on' '@on' "$(t_state "$_lab")"
   # never started in this boot, and nothing has written a log: the neutral
   # word is the only true one
-  case "$(t_run "$_lab" list)" in
+  _o=$(t_run "$_lab" list)
+  case "$_o" in
     *NOT-STARTED*) t_ok '@on  status         -> NOT-STARTED, with no evidence either way' ;;
-    *) t_no 'untouched @on status' 'NOT-STARTED' "$(t_run "$_lab" list)" ;;
+    *) t_no 'untouched @on status' 'NOT-STARTED' "$_o" ;;
   esac
 
   t_run "$_lab" disable >/dev/null 2>&1
@@ -4854,14 +4846,12 @@ rt_matrix() {
     t_no 'on + run re-ran the program' "a pid different from '${_pidb:-none}'" "$_pida"
   fi
 
-  # STATUS must say what the state MEANS, not print a dash and leave the
-  # reader to infer it from the STATE and TRIGGER columns.
-  # ...but once my-lc has started it in this boot, 'not-started' would be a
-  # worse answer than the one the evidence supports
+  # The job wrote its log during the run, so STOPPED survives bootout.
   t_run "$_lab" stop >/dev/null 2>&1
-  case "$(t_run "$_lab" list)" in
-    *STOPPED*) t_ok 'on   + stop           -> STOPPED, because it demonstrably ran' ;;
-    *) t_no 'stopped after a stop' 'STOPPED' "$(t_run "$_lab" list)" ;;
+  _o=$(t_run "$_lab" list)
+  case "$_o" in
+    *STOPPED*) t_ok 'on   + stop           -> STOPPED, with a log write since boot' ;;
+    *) t_no 'stopped after a stop' 'STOPPED' "$_o" ;;
   esac
   t_run "$_lab" start >/dev/null 2>&1
 
@@ -6442,6 +6432,9 @@ rt_calendar() {
   # that command without adding overrides to launchd's disabled database.
   _offlab="$SELFTEST_PREFIX-off"
   plutil -replace Label -string "$_offlab" -o "$_cd2/$_offlab.plist" "$_cd2/$_clab.plist"
+  # The configured log has never been created. The first status still writes
+  # its approximate watermark, which the second status must distinguish.
+  plutil -insert StandardOutPath -string "$_cd2/off.out" "$_cd2/$_offlab.plist"
   _sd="$_cd2/disabled"; mkdir "$_sd"
   printf '"%s" => disabled\n' "$_offlab" "$_ilab" > "$_sd/disabled"
   printf '\tservices = {\n\t       0       - %s\n\t}\n' "$_ilab" > "$_sd/loaded"
@@ -6453,14 +6446,48 @@ case "$1:$2" in
   *) exit 1 ;;
 esac
 STUB
-  chmod 755 "$_sd/launchctl"
+  # Use a known boot boundary even when the caller's sandbox hides it.
+  cat > "$_sd/sysctl" <<'STUB'
+#!/bin/dash
+[ "$*" = '-n kern.boottime' ] || exit 1
+cat "${0%/*}/boot"
+STUB
+  printf '{ sec = %s, usec = 0 }\n' "$(( $(now_epoch) - 3600 ))" > "$_sd/boot"
+  chmod 755 "$_sd/launchctl" "$_sd/sysctl"
   printf '%s\t%s\t%s\t%s\t-\n' "$_iran" "$SCOPE" "$_ilab" END > "$_rlf"
+  _offmark=$(STATE_DIR="$_cd2/st" mark_file "$_offlab")
+  for _look in first second; do
+    _o=$(PATH="$_sd:$PATH" TEST_DOMAIN="$DOMAIN" MY_LC_CONFIG="$_cd2/conf" \
+         "$0" $_sf2 --all "$_offlab" status 2>&1)
+    case "$_o" in
+      *'off  disabled'*NOT-STARTED*) t_ok "$_look status of a disabled calendar job says NOT-STARTED" ;;
+      *) t_no "$_look status of a disabled calendar job" 'off disabled, NOT-STARTED' "$_o" ;;
+    esac
+    case "$_o" in
+      *LAST~:*|*NEXT:*|*NEXT~:*) t_no "$_look status of a disabled calendar job" 'no inferred run time' "$_o" ;;
+      *) t_ok "$_look status of a disabled calendar job has no inferred run time" ;;
+    esac
+    if [ "$_look" = first ]; then
+      t_eq 'the first status wrote an approximate watermark' approx "$(cut -f4 "$_offmark" 2>/dev/null)"
+    fi
+  done
+
+  # The exact offsets are captured before an action, including failed starts.
+  printf '\t0\t0\texact\n' > "$_offmark"
   _o=$(PATH="$_sd:$PATH" TEST_DOMAIN="$DOMAIN" MY_LC_CONFIG="$_cd2/conf" \
        "$0" $_sf2 --all "$_offlab" status 2>&1)
   case "$_o" in
-    *NEXT:*|*NEXT~:*) t_no 'disabled calendar job' 'off disabled, NOT-STARTED, no next time' "$_o" ;;
-    *'off  disabled'*NOT-STARTED*) t_ok 'an unloaded disabled calendar job has no next time' ;;
-    *) t_no 'disabled calendar job' 'off disabled, NOT-STARTED' "$_o" ;;
+    *'off  disabled'*NOT-STARTED*) t_ok 'an exact watermark alone does not establish a run' ;;
+    *) t_no 'an exact watermark without a run' 'off disabled, NOT-STARTED' "$_o" ;;
+  esac
+
+  touch -t 200001010000 "$_offmark"
+  printf '%s\t%s\t%s\t%s\t-\n' "$_iran" "$SCOPE" "$_offlab" END >> "$_rlf"
+  _o=$(PATH="$_sd:$PATH" TEST_DOMAIN="$DOMAIN" MY_LC_CONFIG="$_cd2/conf" \
+       "$0" $_sf2 --all "$_offlab" status 2>&1)
+  case "$_o" in
+    *'off  disabled'*'STOPPED LAST:'*) t_ok 'a recorded run since boot establishes STOPPED and LAST:' ;;
+    *) t_no 'disabled calendar job that ran since boot' 'off disabled, STOPPED LAST:' "$_o" ;;
   esac
   _o=$(PATH="$_sd:$PATH" TEST_DOMAIN="$DOMAIN" MY_LC_CONFIG="$_cd2/conf" \
        "$0" $_sf2 --all "$_ilab" status 2>&1)

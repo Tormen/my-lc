@@ -371,7 +371,8 @@ TRIGGER column's answer, and saying it twice told you nothing:
 | `RUNNING pid 864` | its start could not be read, or `ps` gave one in the future |
 | `OK LAST:2026-09-02_1732[0]` | the raw exit code beside the word derived from it |
 | `FAILED LAST:2026-09-02_1732[1 general error]` | so a wrong reading is visible here |
-| `NOT-RUN` / `NOT-STARTED` / `STOPPED` | states, not outcomes — left uncoloured |
+| `NOT-RUN` / `NOT-STARTED` | loaded with no run yet / unloaded with no evidence of activity since boot |
+| `STOPPED` | unloaded, with a recorded run or a log write since boot |
 | `!! CANNOT-WORK no-GUI-session` | it cannot work where it is, and why |
 | `!! ... NOT-ARMED` | a watch launchd is not watching: it will never fire |
 | `DUE-WAS:<when>` | a calendar job whose recorded run is more than `CAL_SKEW` from its schedule: late, run by hand, or the schedule changed |
@@ -379,9 +380,9 @@ TRIGGER column's answer, and saying it twice told you nothing:
 Four kinds of time, each named for exactly what it is:
 
 - **`LAST:`** — a real run time, from the run recorder below
-- **`LAST~:`** — *reasoned, not observed*: a boot-triggered service that has
-  run, ran when it was loaded; a calendar job ran at its previous occurrence.
-  Suppressed when the evidence contradicts it
+- **`LAST~:`** — an estimate shown when launchd has an exit code. It uses
+  boot time or the previous calendar occurrence. A newer log write suppresses
+  the estimate
 - **`LAST-WROTE:`** — when its log was last written, which is **not** when it
   last ran: a service can run every minute and speak once an hour
 - **`NEXT:`** computed from the plist for calendar jobs, **`NEXT~:`** an ETA
