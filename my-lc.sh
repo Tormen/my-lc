@@ -15,8 +15,8 @@ SCRIPT_NAME=my-lc
 # so a copy with no git beside it can be traced back to a commit. It is
 # deliberately NOT authoritative: it goes stale silently if the file is
 # edited afterwards.
-SCRIPT_VERSION="v1.0.9"
-SCRIPT_COMMIT="21fda08"
+SCRIPT_VERSION="v1.0.10"
+SCRIPT_COMMIT="3b8599d"
 VERSION="$SCRIPT_VERSION"
 
 # --- runtime flags -----------------------------------------------------
