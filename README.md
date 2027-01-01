@@ -302,8 +302,9 @@ a way to learn the raw commands.
   the filename.
 - **Each log says how big it is**, behind its path — `(315L, 25KB)`, or
   just the size once it is too large to count cheaply, or `empty` /
-  `does not exist yet`. A log that is not a regular file (`/dev/console`)
-  is named, never read.
+  `does not exist yet`. A log the caller cannot read is marked `?` in the
+  table and `not readable as <user>` in its record and log section. A log
+  that is not a regular file (`/dev/console`) is named, never read.
 - **`status` shows the command line, not just the program** — every
   argument as launchd would run it, quoted where needed:
   `/bin/sh -c "echo hi there"`. `program: /bin/sh` on its own says almost
@@ -500,3 +501,10 @@ run list's guard) reads the source only, so the gate runs it with every change.
 `my-lc.sh.tests.links` ties the tests that run my-lc as a program to the
 dispatch and to the verb each drives, which their text does not name. With it
 in the tree, every commit of this folder needs `my-rollout gate sh/my-lc` first.
+
+## Learned
+
+### 2027-01-01 10:09  #FROM:`stat -Lf '%HT' -- <path>` on macOS
+
+For a dangling symlink, BSD `stat -L` reports the link type. For a symlink
+whose target crosses an inaccessible directory, it reports `Permission denied`.

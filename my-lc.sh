@@ -215,16 +215,15 @@ TRIGGER — why it would run, read from the plist
   watch    WatchPaths           queue    QueueDirectories
   sock     Sockets              xpc      MachServices
   login    LimitLoadToSessionType        manual  none of the above
-  ERR is the service's own stderr: the line count and WHEN THE LAST line
-  was written. Any non-empty stderr is highlighted. The exception is a
+  ERR shows the service's stderr line count. STATUS dates the last log
+  write. Non-empty stderr is highlighted. The exception is a
   service whose stdout is the same file - an error cannot be told apart
   from ordinary output there, so it reads 'merged with stdout: NNL' and is
   left plain.
 
   A trailing ! means a watched path is missing — usually why a watch
-  service never fires. A ? means the plist could not be read (rerun as
-  root). MISSING and ? are never conflated: a path under an unreadable
-  directory is ?, never a false MISSING.
+  service never fires. A ? marks a plist, watched path or log that the
+  caller cannot read.
 
 STATUS — whatever is relevant for that kind of service
   RUNNING SINCE:<when> [4d2h] pid 1869
@@ -408,14 +407,31 @@ exit_meaning() {
   printf '%s' "$_em"
 }
 
+# Classify a configured log for the current caller before any content reads.
+log_file_access() {
+  if [ ! -e "$1" ]; then
+    case "$(path_verdict "$1")" in
+      MISSING) LOG_ACCESS=missing; return 0 ;;
+      '?'*)    LOG_ACCESS=unreadable; return 0 ;;
+    esac
+  fi
+  if [ ! -f "$1" ]; then LOG_ACCESS=nonregular
+  elif [ ! -r "$1" ]; then LOG_ACCESS=unreadable
+  else LOG_ACCESS=readable
+  fi
+}
+
 # How big a log is, for the record view. The size is free from stat; the
 # line count is not, so a log past BIG_DELTA is reported by size alone
 # rather than reading a gigabyte to produce one number.
 log_size_note() {
   [ -n "$1" ] || return 0
-  if [ ! -e "$1" ]; then printf 'does not exist yet'; return; fi
-  if [ ! -f "$1" ]; then printf 'not a regular file'; return; fi
-  if [ ! -r "$1" ]; then printf 'not readable as %s' "$(id -un)"; return; fi
+  log_file_access "$1"
+  case "$LOG_ACCESS" in
+    missing)    printf 'does not exist yet'; return ;;
+    nonregular) printf 'not a regular file'; return ;;
+    unreadable) printf 'not readable as %s' "$(id -un)"; return ;;
+  esac
   _lsz=$(stat -Lf '%z' "$1" 2>/dev/null)
   [ -n "$_lsz" ] || return 0
   _lmt=$(file_epoch "$1")
@@ -832,18 +848,32 @@ path_verdict() {
     if [ -d "$_pv" ]; then printf 'ok dir'; else printf 'ok file'; fi
     return 0
   fi
-  # Not visible. Walk the parents: the first component we may not search
-  # makes the answer unknown, not absent.
-  _d=$(dirname "$_pv")
+  # stat distinguishes a missing component from a permission error, even
+  # inside a symlink target. BSD stat falls back to the link for a missing
+  # target, so a link reported here is also a missing target.
+  if _pv_stat=$(LC_ALL=C stat -Lf '%HT' -- "$_pv" 2>&1); then
+    case "$_pv_stat" in
+      'Symbolic Link') printf 'MISSING' ;;
+      Directory)       printf 'ok dir' ;;
+      *)               printf 'ok file' ;;
+    esac
+    return 0
+  fi
+  case "$_pv_stat" in
+    *': No such file or directory'|*': Not a directory') printf 'MISSING'; return 0 ;;
+  esac
+  # Name the inaccessible parent when it is visible in the original path.
+  _d=$(dirname -- "$_pv")
   while [ "$_d" != / ] && [ -n "$_d" ]; do
     if [ -e "$_d" ]; then
       [ -x "$_d" ] || { printf '? %s not readable' "$_d"; return 0; }
       break
     fi
-    _d=$(dirname "$_d")
+    _parent=$(dirname -- "$_d")
+    [ "$_parent" != "$_d" ] || break
+    _d=$_parent
   done
-  # Every parent that exists is searchable, so the path is genuinely absent.
-  printf 'MISSING'
+  printf '? %s not readable' "$_pv"
 }
 
 # Which of the three permission digits applies to USER for PATH: the owner
@@ -1506,13 +1536,12 @@ runlog_recent() {
 # would bury the one that matters, so the caller decides.
 log_indicator() {
   [ -n "$1" ] || { [ "$2" = say ] && printf 'no path set' || printf -- '-'; return; }
-  [ -e "$1" ] || { [ "$2" = say ] && printf 'no file yet'  || printf -- '-'; return; }
-  # A log destination is not always a regular file: several Apple daemons
-  # point StandardOutPath at /dev/console. Reading one of those BLOCKS
-  # forever, so a device, fifo or socket is reported as what it is and
-  # never measured.
-  [ -f "$1" ] || { printf 'dev'; return; }
-  [ -r "$1" ] || { printf '?'; return; }
+  log_file_access "$1"
+  case "$LOG_ACCESS" in
+    missing)    [ "$2" = say ] && printf 'no file yet' || printf -- '-'; return ;;
+    nonregular) printf 'dev'; return ;;
+    unreadable) printf '?'; return ;;
+  esac
   _sz=$(wc -c < "$1" 2>/dev/null | tr -d ' ')
   [ "${_sz:-0}" -gt 0 ] 2>/dev/null || { [ "$2" = say ] && printf 'empty' || printf -- '-'; return; }
   _ln=$(wc -l < "$1" 2>/dev/null | tr -d ' ')
@@ -2186,7 +2215,8 @@ render_table() {
   _anyq=0
   while IFS="$FS1" read -r _l _d _p _a _st _tr _su _er _ou _pr _us _ef _of _wat; do
     [ -n "$_l" ] || continue
-    case "$_tr" in *'?'*) _anyq=1 ;; esac
+    case "$_tr:$_er" in *'?'*) _anyq=1 ;; esac
+    [ "$VRB:$_ou" != '1:?' ] || _anyq=1
     _c=$C_OFF
     case "$_st" in
       on)   _c=$C_ON ;;
@@ -2236,7 +2266,7 @@ render_table() {
   done < "$_f"
 
   if [ "$_anyq" = 1 ] && [ "$QUIET" != 1 ]; then
-    printf '%s? = plist or watched path not readable as %s; rerun as root%s\n' \
+    printf '%s? = plist, watched path or log not readable as %s; rerun as root%s\n' \
       "$C_DIM" "$(id -un)" "$C_OFF"
   fi
 }
@@ -2834,8 +2864,8 @@ runs_of() {
 write_mark() {
   ensure_state_dir || return 0
   _mf=$(mark_file "$1")
-  _eo=0; [ -n "$2" ] && [ -r "$2" ] && _eo=$(wc -c < "$2" | tr -d ' ')
-  _oo=0; [ -n "$3" ] && [ -r "$3" ] && _oo=$(wc -c < "$3" | tr -d ' ')
+  _eo=0; [ -f "$2" ] && [ -r "$2" ] && _eo=$(wc -c < "$2" | tr -d ' ')
+  _oo=0; [ -f "$3" ] && [ -r "$3" ] && _oo=$(wc -c < "$3" | tr -d ' ')
   printf '%s\t%s\t%s\t%s\n' "$(runs_of "$1")" "$_eo" "$_oo" "$4" > "$_mf" 2>/dev/null
   return 0
 }
@@ -2866,6 +2896,7 @@ show_log_delta() {
   fi
 
   _shown=0
+  _reported_access=0
   _same=0
   [ -n "$_ef" ] && [ "$_ef" = "$_of" ] && _same=1
   for _which in stderr stdout; do
@@ -2876,11 +2907,16 @@ show_log_delta() {
       [ "$_which" = stdout ] && continue
       _which='stderr+stdout (one file)'
     fi
-    [ -e "$_lf" ] || continue
-    if [ ! -r "$_lf" ]; then
-      printf '\n  %s: not readable as %s; rerun as root\n' "$_which" "$(id -un)"
-      continue
-    fi
+    log_file_access "$_lf"
+    case "$LOG_ACCESS" in
+      missing) continue ;;
+      unreadable)
+        printf '\n  %s: not readable as %s; rerun as root\n' "$_which" "$(id -un)"
+        _reported_access=1; continue ;;
+      nonregular)
+        printf '\n  %s: not a regular file\n' "$_which"
+        _reported_access=1; continue ;;
+    esac
     _sz=$(wc -c < "$_lf" | tr -d ' ')
     [ -n "$_off" ] || _off=$(( _sz > 0 ? 0 : 0 ))
     # a shorter file than the mark means it was rotated or truncated
@@ -2936,7 +2972,8 @@ show_log_delta() {
       sed 's/^/    /' "$_src"
     fi
   done
-  [ "$_shown" = 0 ] && printf '\n  %s%s: no log files exist yet%s\n' "$C_DIM" "$_hdr" "$C_OFF"
+  [ "$_shown$_reported_access" = 00 ] &&
+    printf '\n  %s%s: no log files exist yet%s\n' "$C_DIM" "$_hdr" "$C_OFF"
   # Refresh the approximate boundary for next time.
   [ "$_kind" = exact ] || write_mark "$_l" "$_ef" "$_of" approx
   return 0
@@ -6966,6 +7003,50 @@ rt_logs() {
   : > "$_el"
   t_eq 'log_indicator reports - for an empty log' '-' "$(log_indicator "$_el")"
   t_eq 'log_indicator reports - for a missing log' '-' "$(log_indicator "$_ld/nope")"
+
+  # A configured stdout under a searchable parent can be missing. Under a
+  # private parent, status cannot tell even when we know the log is there.
+  printf 'AGENT_DIRS="%s"\nDAEMON_DIRS="%s"\nRUNLOG_STATE="%s/runs/@USER@"\n' \
+    "$TMPD" "$TMPD" "$TMPD" >> "$T_CONF"
+  _closed="$_ld/private logs"
+  mkdir "$_closed"
+  _protected="$_closed/stdout.log"
+  printf 'private line\n' > "$_protected"
+  _access_label="$SELFTEST_PREFIX-access"
+  _access_plist=$(t_plist access "<key>StandardOutPath</key><string>$_protected</string>")
+  _reader=$(id -un)
+  if [ "$(id -u)" = 0 ]; then
+    t_skip 'status on an unreadable log' 'root can traverse the fixture directory'
+  else
+    ln -s "$_protected" "$_ld/link-to-private"
+    chmod 000 "$_closed"
+    _o=$(t_run "$_access_label" status)
+    case "$_o" in
+      *"$_protected   (not readable as $_reader)"*) t_ok 'status reports the inaccessible stdout path' ;;
+      *) t_no 'status reports the inaccessible stdout path' "not readable as $_reader" "$_o" ;;
+    esac
+    case "$_o" in
+      *'no log files exist yet'*|*'private line'*) t_no 'inaccessible stdout in the log section' "only its access error" "$_o" ;;
+      *"stdout: not readable as $_reader"*) t_ok 'the log section reports unreadable stdout' ;;
+      *) t_no 'the log section reports unreadable stdout' "stdout: not readable as $_reader" "$_o" ;;
+    esac
+    _o=$(t_run -V "$_access_label" list)
+    t_eq 'the OUT column marks an inaccessible log' '?' \
+      "$(printf '%s\n' "$_o" | awk -v label="$_access_label" '$1 == label { print $NF }')"
+    t_eq 'a log symlink does not hide a permission error' "not readable as $_reader" \
+      "$(log_size_note "$_ld/link-to-private")"
+    chmod 700 "$_closed"
+  fi
+  _missing="$_closed/missing.log"
+  ln -s "$_missing" "$_ld/dangling"
+  t_eq 'a log symlink to a missing target is missing' 'does not exist yet' \
+    "$(log_size_note "$_ld/dangling")"
+  plutil -replace StandardOutPath -string "$_missing" "$_access_plist"
+  _o=$(t_run "$_access_label" status)
+  case "$_o" in
+    *"$_missing   (does not exist yet)"*'no log files exist yet'*) t_ok 'status still reports a genuinely missing stdout' ;;
+    *) t_no 'status reports a missing log' 'does not exist yet, no log files exist yet' "$_o" ;;
+  esac
 }
 
 rt_completion() {
