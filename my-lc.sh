@@ -235,8 +235,8 @@ STATUS — whatever is relevant for that kind of service
                       has run, ran when it was loaded - i.e. at boot
   LAST-WROTE:         when its log was last written, which is NOT when it
                       last ran - a service can run hourly and stay silent
-  NEXT:               computed from the plist, for calendar jobs only
-  NEXT~:              an ETA for an interval job: the last run plus its
+  NEXT:               computed from the plist for an enabled calendar job
+  NEXT~:              an ETA for an enabled interval job: the last run plus its
                       interval, so it needs a recorded run ('install').
                       One in the past means overdue, not wrong
   DUE-WAS:<when>      a calendar job whose recorded run is more than
@@ -1417,10 +1417,11 @@ discover_scope() {
           esac
         fi ;;
     esac
-    # NEXT: exists for exactly one kind of service, and nothing else on the
-    # screen can tell you - launchd exposes no next-fire time at all.
-    case "$_tg" in
-      *cal*)
+    # Disabled jobs have no next run to report. For enabled jobs, launchd
+    # exposes no next-fire time, so derive it from the trigger.
+    case "$_st:$_tg" in
+      off:*|@off:*) ;;
+      *:*cal*)
         if [ -n "$_pl" ]; then
           _nx=$(next_calendar "$_pl")
           [ -n "$_nx" ] && _su="$_su NEXT:$(when "$_nx")"
@@ -1429,7 +1430,7 @@ discover_scope() {
       # <interval> after the last run, so the answer is only as good as the
       # last run - which is why this needs the recorder, and why it is '~'.
       # An estimate in the PAST is not wrong, it is overdue, and worth seeing.
-      *every*)
+      *:*every*)
         if [ -n "$_lastrun" ]; then
           _iv=${_tg#*every}; _iv=${_iv%%+*}; _iv=${_iv%s}
           case "$_iv" in
@@ -4286,8 +4287,8 @@ my_lc_main() {
 }
 
 # ======================================================================
-# self-tests — real launchd, never a mock. Fixtures are generated here;
-# nothing is shipped alongside the script.
+# self-tests — generated fixtures for launchd, with controlled replies
+# for cases that would otherwise change persistent state.
 # ======================================================================
 
 T_PASS=0; T_FAIL=0; T_SKIP=0
@@ -6372,7 +6373,7 @@ rt_calendar() {
     printf '<plist version="1.0"><dict>\n'
     printf '  <key>Label</key><string>%s</string>\n' "$_clab"
     printf '  <key>ProgramArguments</key><array><string>/usr/bin/true</string></array>\n'
-    printf '  <key>StartCalendarInterval</key><dict><key>Hour</key><integer>3</integer><key>Minute</key><integer>17</integer></dict>\n'
+    printf '  <key>StartCalendarInterval</key><dict><key>Hour</key><integer>18</integer><key>Minute</key><integer>15</integer></dict>\n'
     printf '</dict></plist>\n'; } > "$_cd2/$_clab.plist"
   printf 'AGENT_DIRS="%s"\nDAEMON_DIRS="%s"\nSTATE_DIR="%s/st"\nRUNLOG_STATE="%s/rl/@USER@/my-lc"\n' \
     "$_cd2" "$_cd2" "$_cd2" "$_cd2" > "$_cd2/conf"
@@ -6389,6 +6390,8 @@ rt_calendar() {
   _o=$(MY_LC_CONFIG="$_cd2/conf" "$0" $_sf2 "$_clab" list 2>&1)
   case "$_o" in *"LAST:$_dues"*) t_ok 'a recorded run is reported as LAST:, not inferred' ;;
     *) t_no 'recorder wins' "LAST:$_dues" "$_o" ;; esac
+  case "$_o" in *NEXT:*_1815*) t_ok 'an enabled calendar job shows its next scheduled time' ;;
+    *) t_no 'enabled calendar job' 'NEXT: at 18:15' "$_o" ;; esac
   case "$_o" in *DUE-WAS*) t_no 'agreement is silent' 'no DUE-WAS' "$_o" ;;
     *) t_ok 'and when it matches the schedule, the check says nothing' ;; esac
 
@@ -6422,6 +6425,39 @@ rt_calendar() {
   _o=$(MY_LC_CONFIG="$_cd2/conf" "$0" $_sf2 "$_clab" list 2>&1)
   case "$_o" in *"DUE-WAS:$_dues"*) t_ok 'a run that missed its slot is reported against the schedule' ;;
     *) t_no 'skew reported' "DUE-WAS:$_dues" "$_o" ;; esac
+
+  # A disabled 18:15 mirror job showed "off disabled", "NOT-STARTED"
+  # and "NEXT:" in the same record. Stub the domain reads to exercise
+  # that command without adding overrides to launchd's disabled database.
+  _offlab="$SELFTEST_PREFIX-off"
+  plutil -replace Label -string "$_offlab" -o "$_cd2/$_offlab.plist" "$_cd2/$_clab.plist"
+  _sd="$_cd2/disabled"; mkdir "$_sd"
+  printf '"%s" => disabled\n' "$_offlab" "$_ilab" > "$_sd/disabled"
+  printf '\tservices = {\n\t       0       - %s\n\t}\n' "$_ilab" > "$_sd/loaded"
+  cat > "$_sd/launchctl" <<'STUB'
+#!/bin/dash
+case "$1:$2" in
+  print-disabled:"$TEST_DOMAIN") cat "${0%/*}/disabled" ;;
+  print:"$TEST_DOMAIN") cat "${0%/*}/loaded" ;;
+  *) exit 1 ;;
+esac
+STUB
+  chmod 755 "$_sd/launchctl"
+  printf '%s\t%s\t%s\t%s\t-\n' "$_iran" "$SCOPE" "$_ilab" END > "$_rlf"
+  _o=$(PATH="$_sd:$PATH" TEST_DOMAIN="$DOMAIN" MY_LC_CONFIG="$_cd2/conf" \
+       "$0" $_sf2 --all "$_offlab" status 2>&1)
+  case "$_o" in
+    *NEXT:*|*NEXT~:*) t_no 'disabled calendar job' 'off disabled, NOT-STARTED, no next time' "$_o" ;;
+    *'off  disabled'*NOT-STARTED*) t_ok 'an unloaded disabled calendar job has no next time' ;;
+    *) t_no 'disabled calendar job' 'off disabled, NOT-STARTED' "$_o" ;;
+  esac
+  _o=$(PATH="$_sd:$PATH" TEST_DOMAIN="$DOMAIN" MY_LC_CONFIG="$_cd2/conf" \
+       "$0" $_sf2 --all "$_ilab" status 2>&1)
+  case "$_o" in
+    *NEXT:*|*NEXT~:*) t_no 'disabled interval job' '@off, no next time' "$_o" ;;
+    *@off*) t_ok 'a loaded disabled interval job has no ETA' ;;
+    *) t_no 'disabled interval job' '@off' "$_o" ;;
+  esac
   cleanup_fixtures
 }
 

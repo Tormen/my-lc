@@ -386,7 +386,8 @@ Four kinds of time, each named for exactly what it is:
   last ran: a service can run every minute and speak once an hour
 - **`NEXT:`** computed from the plist for calendar jobs, **`NEXT~:`** an ETA
   for interval ones (the last run plus the interval, so only as good as that
-  run). One in the past means overdue. Omitted calendar keys are wildcards,
+  run). Both appear only for enabled jobs. An ETA in the past means overdue.
+  Omitted calendar keys are wildcards,
   as launchd treats them (`Hour 3` alone is every minute from 03:00 to
   03:59), and the current UTC offset is used, so across a DST change a
   `NEXT:` can be an hour out
