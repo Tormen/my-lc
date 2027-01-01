@@ -5319,8 +5319,36 @@ rt_truncate() {
 
 rt_verbose() {
   t_sec 'W. -V adds detail, and --both merges the domains'
-  _o=$("$0" --all list 2>&1)
-  _ov=$("$0" --all -V list 2>&1)
+  # Both domains are a fixture, launchd's answers included: real jobs come and
+  # go between two listings. The case: an ssh login's com.openssh.sshd.<UUID>,
+  # loaded only while --both ran. T_TRANSIENT loads such a job for one listing.
+  _bd="$TMPD/both"; mkdir -p "$_bd/daemons" "$_bd/agents"
+  for _v in loaded idle off shared; do mv "$(t_plist "$_v")" "$_bd/daemons/"; done
+  # 'shared' is in both domains and loaded in one: judging the agents by the
+  # daemons' loaded list shows, and so does taking its second row for a copy
+  for _v in agent shared; do mv "$(t_plist "$_v")" "$_bd/agents/"; done
+  cat > "$_bd/launchctl" <<'STUB'
+#!/bin/dash
+case "$1:$2" in
+  print-disabled:system) printf '\t\t"%s-off" => disabled\n' "$T_LABELS" ;;
+  print-disabled:gui/*)  ;;
+  print:system)
+    printf '\tservices = {\n'
+    printf '\t       0       0 \t%s\n' "$T_LABELS-loaded" "$T_LABELS-shared" "$T_LABELS-noplist"
+    [ -z "$T_TRANSIENT" ] || printf '\t     707       - \t%s\n' "$T_TRANSIENT"
+    printf '\t}\n' ;;
+  print:gui/*) printf '\tservices = {\n\t       0       1 \t%s\n\t}\n' "$T_LABELS-agent" ;;
+  *) exit 1 ;;
+esac
+STUB
+  chmod 755 "$_bd/launchctl"
+  printf 'DAEMON_DIRS="%s"\nAGENT_DIRS="%s"\nSTATE_DIR="%s"\nDEFAULT_SCOPE=daemons\nALL_MEANS=non-apple\nCOLOR=never\n' \
+    "$_bd/daemons" "$_bd/agents" "$_bd/state" > "$_bd/conf"
+  _run() { PATH="$_bd:$PATH" T_LABELS="$SELFTEST_PREFIX" T_TRANSIENT="${_transient:-}" \
+           MY_LC_CONFIG="$_bd/conf" "$0" --all "$@" list 2>&1; }
+  _transient=
+  _o=$(_run)
+  _ov=$(_run -V)
 
   # -V adds the OUT column, which is informational rather than actionable
   case "$_o"  in *' OUT'*) t_no 'OUT is not in the default view' 'no OUT column' 'it is there' ;;
@@ -5338,54 +5366,36 @@ rt_verbose() {
   case "$_ov" in *' as root'*) t_ok '-V spells out the user even when it is the default' ;;
     *) t_no '-V shows the default user' 'as root' "$(printf '%s\n' "$_ov" | sed -n '2p')" ;; esac
 
-  # --both merges the two domains and says which is which. Each one-domain
-  # view is taken just before AND just after it: the machine changes while
-  # the suite runs (other tests, other suites, real jobs), so --both is held
-  # only to what the two views agree on (t_bracket).
-  t_view daemons > "$TMPD/d.before"; t_view agents > "$TMPD/a.before"
-  _ob=$("$0" --all --both list 2>&1)
-  t_view daemons > "$TMPD/d.after";  t_view agents > "$TMPD/a.after"
+  # --both merges the two domains and says which is which: its rows are those
+  # of the two one-domain views, plus the job that was loaded only for it
+  _od=$(printf '%s\n' "$_o" | t_rows)
+  _oa=$(_run --agents | t_rows)
+  _transient=com.openssh.sshd.1FD94EE3-A6EE-4900-9DD9-FB65EFE3916C
+  _ob=$(_run --both)
   case "$_ob" in *'DOMAIN'*) t_ok '--both adds a DOMAIN column' ;;
     *) t_no '--both DOMAIN column' 'a DOMAIN header' "$(printf '%s\n' "$_ob" | head -n 1)" ;; esac
-  _nsys=$(printf '%s\n' "$_ob" | awk 'NR>1 && $1=="system" { n++ } END { print n+0 }')
-  _ngui=$(printf '%s\n' "$_ob" | awk 'NR>1 && $1 ~ /^gui\// { n++ } END { print n+0 }')
-  if [ "$_nsys" -gt 0 ] && [ "$_ngui" -gt 0 ]; then
-    t_ok "--both lists both domains ($_nsys system, $_ngui gui)"
-  else t_no '--both merges the domains' 'rows from each' "$_nsys system, $_ngui gui"; fi
-
-  # the merge must not duplicate a label, and must not lose one
-  _dup=$(printf '%s\n' "$_ob" | awk 'NR>1 { print $1 " " $2 }' | sort | uniq -d | wc -l | tr -d ' ')
-  t_eq '--both produces no duplicate domain+label pairs' 0 "$_dup"
-  printf '%s\n' "$_ob" | awk -v b="$SELFTEST_BASE-" 'NR>1 && $1=="system" && index($2, b) != 1 {print $2}' | sort > "$TMPD/d.both"
-  t_eq '--both keeps every daemon the daemon-only view had, and invents none' '' \
-       "$(t_bracket "$TMPD/d.before" "$TMPD/d.after" "$TMPD/d.both")"
-
-  # ...and every agent, with the same state. The loaded set is per domain
-  # and lives in one file, so a missing reload between the passes silently
-  # judged agents against the daemons' loaded list.
-  printf '%s\n' "$_ob" | awk -v b="$SELFTEST_BASE-" 'NR>1 && $1 ~ /^gui\// && index($2, b) != 1 {print $2, $3}' | sort > "$TMPD/a.both"
-  t_eq '--both agrees with --agents on every agent and its state' '' \
-       "$(t_bracket "$TMPD/a.before" "$TMPD/a.after" "$TMPD/a.both")"
+  t_eq 'the daemon-only view lists the daemons and their states' \
+       "$(printf "$SELFTEST_PREFIX-%s\n" 'idle @on' 'loaded on' 'noplist orphan' 'off off' 'shared on')" \
+       "$(printf '%s\n' "$_od" | awk '{ print $1, $2 }')"
+  t_eq 'the agent-only view lists the agents and their states' \
+       "$(printf "$SELFTEST_PREFIX-%s\n" 'agent on' 'shared @on')" \
+       "$(printf '%s\n' "$_oa" | awk '{ print $1, $2 }')"
+  _sys=$(printf '%s\n' "$_ob" | awk '$1 == "system"' | t_rows 2)
+  t_eq '--both keeps every daemon row the daemon-only view had, beside a job loaded only for it' \
+       "$_od" "$(printf '%s\n' "$_sys" | awk -v t="$_transient" '$1 != t')"
+  t_eq '...and lists that short-lived job once' \
+       "$_transient orphan" "$(printf '%s\n' "$_sys" | awk -v t="$_transient" '$1 == t { print $1, $2 }')"
+  t_eq '--both keeps every agent row the agent-only view had' \
+       "$_oa" "$(printf '%s\n' "$_ob" | awk '$1 ~ /^gui\//' | t_rows 2)"
 }
 
-# One domain's rows as my-lc lists them -- daemons: the label; agents: the
-# label and its state -- sorted, without the '? = ...' footer and without the
-# suite's own fixtures, which other tests load and unload all the time.
-t_view() {
-  case "$1" in
-    daemons) "$0" --all list 2>/dev/null \
-               | awk -v b="$SELFTEST_BASE-" 'NR>1 && $1!="?" && index($1, b) != 1 {print $1}' ;;
-    agents)  "$0" --all --agents list 2>/dev/null \
-               | awk -v b="$SELFTEST_BASE-" 'NR>1 && $1!="?" && index($1, b) != 1 {print $1, $2}' ;;
-  esac | sort
-}
-
-# What --both ($3) gets wrong against one domain's view taken before ($1) and
-# after ($2) it: a row both views held and --both lacks ('lost: ...'), a row
-# --both holds and neither view had ('invented: ...'). Nothing when it is right.
-t_bracket() {
-  comm -12 "$1" "$2" | comm -23 - "$3" | sed 's/^/lost: /'
-  sort -u "$1" "$2" | comm -13 - "$3" | sed 's/^/invented: /'
+# The service rows of a listing on stdin, from column $1 on (2 leaves out
+# DOMAIN), one space between words, sorted: two listings size their columns
+# differently. Header and footer are no service rows.
+t_rows() {
+  awk -v c="${1:-1}" '
+    $c == "LABEL" || $c !~ /\./ || $1 == "?" { next }
+    { r = $c; for (i = c + 1; i <= NF; i++) r = r " " $i; print r }' | sort
 }
 
 rt_pstime() {
